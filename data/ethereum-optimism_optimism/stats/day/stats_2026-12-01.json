@@ -1,0 +1,322 @@
+{
+  "interval": {
+    "intervalStart": "2026-12-01T00:00:00.000Z",
+    "intervalEnd": "2026-12-02T00:00:00.000Z",
+    "intervalType": "day"
+  },
+  "repository": "ethereum-optimism/optimism",
+  "overview": "From 2026-12-01 to 2026-12-02, ethereum-optimism/optimism had 5 new PRs (3 merged), 2 new issues, and 22 active contributors.",
+  "topIssues": [
+    {
+      "id": "I_kwDODjvEJM8AAAABWGuwLA",
+      "title": "opgeth-decoupling: run all op-deployer scripts on upstream forge; delete op-chain-ops/script",
+      "author": "sebastianst",
+      "number": 23300,
+      "repository": "ethereum-optimism/optimism",
+      "body": "Part of #20257. Replaces #21743 (Rust script engine, closed as won't-fix) and supersedes #17213. **Blocks #20266.**\n\n## Problem\n\n[`op-chain-ops/script`](https://github.com/ethereum-optimism/optimism/tree/fe7323950e39ded5510a5b18c3458d9f42b73103/op-chain-ops/script) is an in-process Go forge-script executor built on op-geth-only EVM hooks: `vm.Config.PrecompileOverrides`, `CallerOverride`, `NoMaxCodeSize`, and the exported `state.StateUpdate` used by [`script/forking`](https://github.com/ethereum-optimism/optimism/tree/fe7323950e39ded5510a5b18c3458d9f42b73103/op-chain-ops/script/forking). Upstream go-ethereum has no substitute for `CallerOverride`, which pranks and broadcasts depend on, so the host can't be ported to upstream geth.\n\n## Decision: forge is the only script engine\n\nop-deployer already has an opt-in `--use-forge` path ([`apply.go#L317-L340`](https://github.com/ethereum-optimism/optimism/blob/fe7323950e39ded5510a5b18c3458d9f42b73103/op-deployer/pkg/deployer/apply.go#L317-L340), [`forge/`](https://github.com/ethereum-optimism/optimism/tree/fe7323950e39ded5510a5b18c3458d9f42b73103/op-deployer/pkg/deployer/forge)). It runs the deploy scripts through a pinned upstream forge binary, passing ABI bytes into a `runWithBytes(bytes)` entrypoint and parsing the `== Return ==` output. We extend that path until it covers every use, then delete the Go host. We don't re-implement a script engine.\n\nExperiments with forge 1.8.3 confirmed:\n\n- **Genesis-target L1, offline.** `forge script` with no RPC, chaining DeploySuperchain → DeployImplementations → DeployOPChain through a state-in/state-out hook (`vm.loadAllocs` / `vm.dumpState`), reproduces the Go host's L1 allocs with an **equal state root**.\n- **L2Genesis.** A small dump wrapper reproduces the Go host's L2 allocs with an **equal state root**, deterministically.\n- **Keyless dry-run broadcasts** work, including when the sender is a contract such as a Safe.\n- **Cost.** Each forge invocation has a fixed startup of about 1.3 s, so a genesis-target apply takes roughly 3× as long as on the Go host (a sysgo world gains ~5–6 s). Accepted; world caching is an optional follow-up.\n\n## Scope cuts\n\n- **Drop rather than port:** the `calldata`/`noop` deployment targets, `manage`, the script-driven upgrade path (`upgrade/embedded.Upgrade`) and `inspect l2-semvers`. No production consumer uses them, and the \"Thin op-deployer, move ops to netchef\" decision already removes day-2 operations from op-deployer (#21945 removed the `upgrade` CLI).\n- **interopgen:** rebase the op-e2e interop harness onto op-deployer instead of porting it.\n- **op-fetcher:** plain Go eth_calls instead of a forge script.\n\n## Rules\n\n- **Exact state-root parity, then delete.** Genesis-target L1 and L2 genesis each get a differential test against the Go host on reference intents, and their default flips to forge only once it passes. Live deploys are gated by e2e apply tests. Go-host quirks are reproduced during the transition. Changes to genesis output happen afterwards, in a separate and deliberate change.\n- **Flip eagerly.** Each deployment target defaults to forge as soon as it is covered, so production confirms each step early.\n- **Never recompile at runtime.** forge runs offline against a prebuilt bundle, and op-deployer fails if forge compiles. Recompiles break the `prepare`→`continue` bundle digest and can't run in the alpine image (no solc).\n- **One contracts release per op-deployer release** (existing policy). Older bundles are out of scope; a preflight check fails fast on a mismatched bundle.\n- **forge is a runtime dependency** of op-deployer: shipped in its images, auto-downloaded on Linux and macOS.\n\n## Order\n\nDropping the unused paths, hardening the live path and moving the read-only users are independent and can start now. L2Genesis and genesis-target L1 can run in parallel. `prepare`/`continue` and the op-e2e interop harness follow genesis-target L1. The cutover needs everything else. The genesis output cleanup comes last.\n\n## Acceptance criteria\n\n- op-deployer runs every script through forge, and the `--use-forge` flag is gone.\n- `op-chain-ops/script`, `script/forking` and `op-chain-ops/interopgen` are deleted.\n- No monorepo Go package executes EVM code through op-geth's `core/vm` for scripts.\n\n🤖 *Co-created with Claude Opus 5.5*\n\n",
+      "createdAt": "2026-10-09T12:53:48Z",
+      "closedAt": "2026-12-01T10:25:06Z",
+      "state": "CLOSED",
+      "commentCount": 1
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABkHzmAA",
+      "title": "fault-proof: ecrecover precompile oracle result depends on L1 state under EIP-8151 (considered for Hegotá)",
+      "author": "Mannan-Goyal",
+      "number": 24500,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Problem\n\nThe fault proof program accelerates `ecrecover` through the precompile oracle: the kona client hints `0x01 ‖ gas 3000 ‖ input` and reads the matching type-6 key. kona-host computes the answer with revm and takes no L1 state (`rust/kona/bin/host/src/eth/precompiles.rs:56-74`). `MIPS64.step` reads whatever `PreimageOracle.loadPrecompilePreimagePart` stored (`PreimageOracle.sol:402-472`). That function is `external` with no access check, `staticcall`s L1's precompile and overwrites any earlier stored answer, so anyone can reload a key at any time.\n\nWith today's 0x01 a reload stores the same 33 bytes. EIP-8151 (Draft, Considered for Inclusion for Hegotá, not scheduled) makes 0x01 return empty output when the recovered account holds code other than a 7702 delegation indicator. EIP-8298 `SETCODEFROM` (also Considered for Inclusion) lets an EOA adopt such code, and the adoption cannot be undone.\n\n**The bug**: with both on L1, anyone can make the stored answer for an L2 `ecrecover` call differ from kona-host's.\n\n- After the recovered account adopts code, a reload by any account replaces the 33-byte answer (`01` + the address left-padded to 32 bytes) with 1 byte (status 1, no output). `preimagePartOk` stays true and the honest side can't restore the address. If the code comes first, the first load already stores 1 byte.\n- The account doesn't have to be the attacker's: a tuple built from an account's public key alone recovers to that account.\n- The client reads the length prefix first (`rust/kona/crates/proof/preimage/src/oracle.rs:26-35`), so from one constructed pre-state at that read, the deployed MIPS64 returns two post-states: length prefix 33 with the host's answer, 1 after the reload. Cannon's Go VM gives the same pre-state hash and the same two post-states.\n- op-challenger doesn't repair it: `preimagePartOk(key, 0)` is true, so `FaultResponder.PerformAction` sends only the step; the upload it would send carries only the input and leaves 1 byte stored.\n\nNone of this can be exploited on today's L1: it needs a future L1 fork that ships EIP-8151 and, in practice, EIP-8298 (without it, an account with code and a known public key needs an address collision, about 2^80 work).\n\n## What the PoC shows\n\nAnvil fork of Ethereum mainnet at block 26,528,432 (Osaka rules), against OP Mainnet's deployed contracts: PreimageOracle `0x1E1d73536A081Ef2F355d29794547a9770Aeb1E0` (1.1.5), MIPS64 `0xaCc005DCd857B401e4732E6F7837135A22825cfA` (1.10.1) and SuperFaultDisputeGame 0.8.0 (game type 9):\n\n- Both sides follow op-challenger's move rule (reimplemented in the test from `solver.go`; op-challenger itself doesn't run). The attacker creates a game for a forged super root; the bisection ends on the read; the signer adopts code and the attacker reloads; its step against the honest leaf succeeds and the game resolves `DEFENDER_WINS`. With no Guardian action, a withdrawal committed to that root moves OP Mainnet's whole ETHLockbox balance (188,529.587 ETH) about 7 days after the game is created.\n- The suite's 12 tests also pass with `CHAIN=ink` and `CHAIN=unichain`, and their lockboxes (22,862.507 and 18,437.357 ETH) are emptied. Soneium isn't affected: its respected game type is the permissioned type 5.\n- Controls (the signer keeps only its 7702 indicator; today's 0x01): the oracle keeps 33 bytes, the attacker's step reverts `ValidStep()` and the game ends `CHALLENGER_WINS`.\n- The main test beats op-challenger's rule, not every honest strategy: an honest side that also posts the final state of a run with the 1-byte answer as a second execution root wins against that test's timing. An attacker that paces the game, reloading only after the honest side's clock against the split-depth claim has run out, beat all 4 honest timings tried; in those runs the withdrawal finalized 13.0 days or more after the game was created.\n- op-dispute-mon is expected to flag the game (from its source and its own `DefenderWonGame_Disagree` unit test; not run against this game).\n- In separate tests, a Guardian blacklist or retirement before finalization blocks the payout; a pause only delays it until the pause expires (7,884,000 s, about 91 days).\n\nSimulated: the EIP-8151 rule runs in a mock contract (Foundry can't replace 0x01; on 18 inputs the mock matches EELS and go-ethereum), code adoption is `vm.etch`, the VM state at the read is constructed, and intermediate claims are placeholders.\n\n## Fix directions\n\nBoth untested; either has to be live before L1 activates EIP-8151.\n\n1. **Oracle side:** a new PreimageOracle whose `loadPrecompilePreimagePart` answers `_precompile == 0x01` with a stateless secp256k1 recovery instead of calling L1's 0x01. The key and the program don't change, so the absolute prestate stays. The oracle isn't a proxy and MIPS64's `ORACLE` is `immutable` (`MIPS64.sol:73`), so this needs a new oracle and a new MIPS64; on each chain only the VM argument passed to `DisputeGameFactory.setImplementation` changes. The recovery should match revm byte for byte, including on malformed input, and should revert on too little gas rather than store a failure.\n2. **kona-client side:** stop accelerating `ecrecover` in kona-client and recover inside the VM. This needs a new absolute prestate, set through the same `setImplementation` arguments on each chain.\n\nNot enough on their own: a client-side fallback on empty output (the traces still split at the length-prefix read, 33 vs 1), and first-write-wins oracle storage (the account can adopt code before the L2 transaction exists, so every load stores 1 byte).\n\n## Reproduce\n\nOne git patch against `754543da0ed4c4d64707ec6f9f1671ca59653bfe` (paths and line numbers above are at that commit): https://gist.github.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e (about 1.6 MB, sha256 `72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb`). Needs Foundry v1.10.1 and an Ethereum mainnet archive RPC; the tests run on a local fork and send nothing to a real network.\n\n```\ngit init optimism && cd optimism\ngit remote add origin https://github.com/ethereum-optimism/optimism.git\ngit fetch --depth 1 origin 754543da0ed4c4d64707ec6f9f1671ca59653bfe && git checkout FETCH_HEAD\ncurl -L -o op8151-poc.patch 'https://gist.githubusercontent.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e/raw/9ba62ae07b4f515b012fa1d2d678e513377e29b0/op8151-poc.patch'\nshasum -a 256 op8151-poc.patch   # 72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb\ngit apply op8151-poc.patch && cd op8151-poc\nMAINNET_RPC=<archive RPC> ./run-poc.sh    # 12 tests, about a minute; CHAIN=ink or CHAIN=unichain for the other two\n```\n\n`OPTIMISM_DIR=<this checkout> MAINNET_RPC=<archive RPC> WORK=<scratch dir> offchain/run-offchain.sh` (also needs Rust 1.99.1, Go ≥ 1.26 and jq) checks kona-host's value, the Cannon Go VM step, op-challenger's `PerformAction` and the op-dispute-mon unit test.\n\n## References\n\n- bbjubjub on the EIP-8151 Ethereum Magicians thread: [#4](https://ethereum-magicians.org/t/27690/4) (15 Feb 2026) describes this mechanism against an earlier version of the EIP, used by a challenger against a correct proposal (\"the fault proof game executes the precompile on L1 and stores the result\"), and [#6](https://ethereum-magicians.org/t/27690/6) (19 Feb 2026) names the risk to L2 bridges.\n- [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151)'s Security Considerations warn about L2 fault proofs; the [first merged text](https://github.com/ethereum/EIPs/blob/d84e3da074/EIPS/eip-8151.md?plain=1#L137) (line 137) names both kinds of fix: \"removing such acceleration, or migrating to a pure recovery primitive\".\n- #19381 (precompile oracle gas for Glamsterdam).\n\nNew here: the overwrite (loading the key early doesn't protect it), the end-to-end run on deployed bytecode for three chains, and the two changes above that don't fix it.\n",
+      "createdAt": "2026-12-01T11:19:49Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABkBWESQ",
+      "title": "Create Proposer Transition Runbook for Running Old Proposer for Single Dispute Games post Migrate",
+      "author": "jelias2",
+      "number": 24495,
+      "repository": "ethereum-optimism/optimism",
+      "body": "# Description\nWe will need to run 2 proposers for single dispute-games on uni and op for 1 week while old games resolve while the new respected game is a shared superdispute game\n\nCreate the PRs / Runbook to running a Single Dispute Game Proposer to clean up old DG after Superdispute Migrate has occured. ",
+      "createdAt": "2026-12-01T04:13:15Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    }
+  ],
+  "topPRs": [
+    {
+      "id": "PR_kwDODjvEJM8AAAABTDHbRA",
+      "title": "kona-engine!: Specify followed consolidation and match op-node's safe-label rules",
+      "author": "aakoshh",
+      "number": 24489,
+      "body": "Stacked on #24005, part of #23911. Please merge into `einar/23911-delegated-cross-safe` with a merge or rebase merge, not a squash, so the commits stay visible.\n\n## What\n\nkona-node's followed consolidation (Light CL mode, `--l2-follow-source`) now reads top-down against a written spec, and its safe-label rules match op-node's `FollowSource` again.\n\n- **The rules are written down.** The module docs of `consolidate::followed` specify the behaviour as three scenarios, by where the source's local-safe head sits: ahead of the unsafe head, between the local-safe and unsafe heads, or behind the local-safe head. Each has a small diagram and a table from what kona finds to what the labels become: 13 rows in all, each with an ID.\n- **The code follows the spec.** `execute_followed` branches once, on the same three scenarios, into `source_ahead`, `gossip_ahead` and `source_behind`. Each is a few lines ending in a named outcome: `reorg`, `move_unsafe_head_to_source` or `move_local_safe_to_source`. One function, `SourceSafeHeads::cross_safe_update`, decides the safe label in every scenario, and never knowingly breaks `finalized ≤ safe ≤ local-safe ≤ unsafe`. The followed path is 9 functions in about 290 lines of code. Before, both modes shared one 650-line task body of 27 functions.\n- **The tests follow the spec.** Each followed test's doc cites the row it covers, e.g. \"Scenario 2a: `F = 5`, `CS = 7`, `LS = 9`, `U = 20`, `CS' = 8`, `LS' = 10`. `LS = 10` and `CS = 8`.\" A reviewer can check any row against its code and its test.\n- **Derived mode is out of the way.** It moved to its own file, `derived.rs`, as is, so a change to followed mode no longer touches it.\n- **The logs say why.** A reorg's warning says how kona found the chains differ, and each label update says which labels moved and where the engine's labels are now.\n- **It behaves like op-node.** A kona-node and an op-node following the same source end with the same labels, and recover from a faulty source the same way: the execution layer refuses the update, and the engine resets.\n\n### Behaviour changes\n\nFive, each in its own commit, with the tests changed first:\n\n- The source's cross-safe head moves the safe label only when it is higher, as in op-node. kona no longer looks it up in the execution layer, and no longer repairs a stale safe label in place. #24005 added both, op-node has neither, and the engine reset recovers the same labels. See Caveats.\n- A sync status whose local-safe or cross-safe head is below kona's finalized head, or conflicts with it, is skipped up front.\n- A source block right after the unsafe head's height, whose parent isn't the unsafe head, reorgs.\n- When the source's local-safe head is further up than the unsafe head, a lower cross-safe head keeps the safe label, as in op-node. This no longer depends on whether the execution layer holds the safe label.\n- kona never sets the safe label above the new local-safe label. With labels out of order, it takes the source's cross-safe head instead. Below the unsafe head, kona used to keep a safe label above the new local-safe label.\n\nFor operators:\n\n- Log and error messages of the followed path say \"source\" instead of \"delegated\", and say why the labels changed, as above. The warning on every sync status while the execution client syncs is gone.\n- Three corner cases now recover through the execution layer refusing the forkchoice update and an engine reset, as in op-node, instead of in place: a faulty source, a stale safe label, and kona's finalized head moving while a sync status is processed.\n\n## Why\n\n#24005's delegated path couldn't be reviewed with confidence. The decision was spread over about 20 helpers in a task body shared with derivation, which branched on the input in about 15 places. It also did more than op-node's `FollowSource`, with no written rules to check it against, so a reviewer couldn't tell an intended rule from an accident.\n\n## How\n\n- The commits go spec docs → test annotations → split into `derived` and `followed` → renames → behaviour changes. The refactor commits leave the tests unchanged, which is the evidence that they don't change behaviour.\n- `ConsolidateTask` stays one task, which branches on its input once, in `execute`. Followed and derived mode never change at runtime, so separate engine tasks would add an `EngineTask` variant, a request, actor and client-trait changes, and one always-dead variant per node.\n\n## Caveats\n\n- **Dropping the cross-safe lookup and the stale-label repair.** #24005 added both, and op-node has neither: `FollowSource` only compares the cross-safe head's number (`L2BlockRefAdvances`). Without them, a faulty source's cross-safe head, or a stale safe label, reaches the execution layer. The execution layer refuses it, and the engine resets (`stale_safe_label_is_left_to_the_reset`). The cost is one reset and a briefly lower safe label instead of an in-place repair, and only when something is already wrong. We judged that not worth keeping them. They saved one reset in a state that is already faulty. In exchange, they cost an execution-layer lookup of the source's cross-safe head, and a second recovery path beside the reset that had to agree with it. They also made up much of the branching that made the path hard to follow.\n- **More reliance on the execution layer refusing an update.** The one case where that fallback fails is a source forked below kona's finalized block with all its heads above it. The execution layer makes the head canonical before refusing, so it ends up on the fork, and the reset then stops at `MismatchedFinalizedBlock`. #24065 fixes that.\n- **Integration testing.** The unit tests pin every row, including the refusal leading to `Reset`. The `follow_l2` acceptance tests (#23947) cover normal following and an L1 reorg on the source. The corner cases above go through the reset, which no acceptance run reaches without fault injection. #24007's end-to-end scenarios run the real actors against a strict Engine API mock, including reset recovery. They will be updated to these expectations in that PR, along with a new stale-safe-label scenario.\n\n## Alternatives\n\n- Separate engine tasks for the two modes: left for later. See How.\n- Review findings (`rust-code-reviewer`, `deletion-reviewer`):\n  - Fixed: the public docs (`configuration.mdx`, `design/engine.mdx`) still described the removed rules; the module docs on when kona asks the execution layer; leftover \"delegated\" wording; derived-mode logs in the followed path; a lookup filter whose height check always held.\n  - Dismissed: a stale safe label at the height of the source's cross-safe head, which kona would keep while the source is behind. With the execution layer having applied the last update, the safe label and the source's local-safe head are both on its chain, so at equal heights they are the same block.\n  - Left: test parameters left over from the removed cross-safe lookup, the finality check of the local-safe head that the cross-safe check implies, and the label-order check repeated in the derivation actor.\n- Skipped: `interop-reviewer`. No interop verification code changes, and the light CL checks no cross-chain messages itself.\n\n## Potential follow-ups\n\n- Rebase #24007 and #24065 onto this, with the updates described above.\n- #24485: insert only gossiped blocks that extend the unsafe head. The out-of-order label handling can then go.\n- Rename kona's remaining \"delegated\" names, in the derivation actor, its CLI args struct and the docs, to follow source or Light CL.\n- Followed tests: state the expected labels in absolute terms, as the test docs do, instead of applying an update to the initial state. Drop the test parameters left over from the removed cross-safe lookup.\n- Look up blocks with `eth_getHeaderByNumber` (alloy's `get_header_by_number`) where only the hash is needed, across the engine's sync, finalize and followed paths, instead of a block with its transaction hashes.\n- `configuration.mdx`: under interop, the source must be an op-supernode. Also say why the separate local-safe head matters: the batcher reads it.\n\nBREAKING CHANGE: for users of the `kona-engine` crate, `ConsolidateTask::consolidate` is removed, so run the task through `ExecutableEngineTask::execute`. `ConsolidateTaskError::FailedToFetchDelegatedSafeBlock` is now `FailedToFetchSourceSafeBlock`. #24005's `DelegatedSafeHeads` (`try_new`, `safe_head`) and `ConsolidateInput::Delegated` are now `SourceSafeHeads` (`new`, `cross_safe_head`) and `ConsolidateInput::Followed`. Log and error messages of the followed path say \"source\" instead of \"delegated\".\n\n🤖 Co-created with Claude Opus 5.5\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-30T20:36:06Z",
+      "mergedAt": "2026-12-01T10:40:10Z",
+      "additions": 1947,
+      "deletions": 1912
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABTF2I3g",
+      "title": "docs/public-docs: add Actions borrow reference, document borrow and swap",
+      "author": "its-everdred",
+      "number": 24494,
+      "body": "**Problem:** Actions SDK borrow and swap shipped but are mostly undocumented, and some existing snippets no longer match the SDK.\n\n**Solution:** Generate a borrow reference page, document borrow and swap in the Actions guides, and fix snippets that did not match SDK 0.8.1.\n\n- Add `WalletBorrowNamespace` to the generator and a Borrow Documentation page plus nav entry\n- Quickstart: replace \"coming soon\" borrow and swap with working snippets\n- Configuring guide: add borrow and swap provider steps, wire into `createActions`\n- Fix lend snippets: `marketId` param, root `@eth-optimism/actions-sdk` import (no `/assets` subpath), `rpcUrls` as an array\n- Support matrix: mention borrow",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-01T00:10:23Z",
+      "mergedAt": null,
+      "additions": 283,
+      "deletions": 31
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABTMygBg",
+      "title": "op-deployer: keep the tests that a contracts build compiled in its bundle",
+      "author": "sebastianst",
+      "number": 24498,
+      "body": "op-deployer refuses to run on a contracts bundle packed from a build that compiled the tests, with \"forge compiled the project\". This hits a `file://` locator that points at a `forge build` or `just build` of contracts-bedrock, and every bundle the removed `publish-contract-artifacts` job uploaded under forge 1.8.7, such as `artifacts-v1-latest`.\n\nThe bundler always left out `*.t.sol` files, but such a build's compile cache lists the tests as sources. Forge ≥1.8.4 recompiles when a cached source is missing: dynamic test linking marks a test that inherits from a source as a mock. The published `artifacts-v1-074c4c42…` lists 175 tests that it doesn't contain. With them restored from git, its DeploySuperchain run passes without compiling.\n\nThe bundle now keeps the tests that the compile cache lists and still leaves out the others, including those of the libraries. An `--exclude` that matches a part of the build fails the pack instead of writing a bundle that compiles, so the callers' `--exclude=\"*.t.sol\"` goes. Builds with `--skip test`, which CI, the images and `embedded` use, give the same bundle as before. The bundle format version changes, so shared bundles packed by the old code get repacked.\n\nBundles already in GCS stay broken: they lack the files, and nothing publishes bundles any more since #24236. #24497 (Foundry 1.10.1) makes them unusable anyway, since forge ≥1.9 discards caches written by 1.8.7.\n\n🤖 *Co-created with Claude Opus 5.5*\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-01T10:06:22Z",
+      "mergedAt": null,
+      "additions": 99,
+      "deletions": 27
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABTMj2qA",
+      "title": "mise,op-deployer: bump Foundry to 1.10.1",
+      "author": "sebastianst",
+      "number": 24497,
+      "body": "Bumps forge, cast and anvil to 1.10.1. It is the first release that op-deployer can run its sandboxed scripts on: 1.9.0 and later reject `--root` together with `--config-path` (foundry-rs/foundry#18677), and 1.10.1 includes the fix foundry-rs/foundry#18686, which keeps `FOUNDRY_CONFIG` away from the libraries' own configs.\n\n**Security exception requested.** The [Foundry upgrade policy](https://github.com/ethereum-optimism/optimism/blob/a4fb5b04b2/packages/contracts-bedrock/book/src/policies/foundry-upgrades.md) requires an approved design-docs proposal and a release that is at least 3 months old. 1.10.1 was released on 2026-11-26 and has no proposal. It fixes RUSTSEC advisories in `url`, `zstd` and SQLite and redacts private keys and RPC URLs from JSON traces. A review of every Foundry commit from 1.8.7 to 1.10.1 and of the dependencies and release found nothing malicious; its findings and the OP Stack checks are in [this comment](https://github.com/ethereum-optimism/optimism/pull/24497#issuecomment-7308097855).\n\nop-deployer now hands forge its sandbox config through `FOUNDRY_CONFIG` instead of `--config-path`. The project stays the root, so the config no longer sets `root` or absolute `libs`, and project paths containing `=` work again. A new test covers a library with its own `foundry.toml` and remappings; it fails on 1.8.7.\n\nForge 1.9+ discards compile caches written by 1.8.7 or older, so op-deployer can't run an `https://` bundle built before this bump; `embedded` and local builds are rebuilt with the pinned forge.\n\nSince 1.9 and 1.10 change gas accounting, the develop-only `ci`-profile contract tests ran on this branch through a temporary commit, reverted since.\n\n`forge.RunMemory` goes from 512 to 640 MiB: a forge script run peaks at about 530 MiB instead of 475 MiB, which `TestForgeRunMemory` flags.\n\nNot part of this PR:\n- op-deployer also recompiles on bundles published to GCS on develop with 1.8.7; #24498 fixes that.\n- Removing the anvil `bpo2` pin (#23640) follows separately.\n\nCloses #24358\n\n🤖 *Co-created with Claude Opus 5.5*\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-01T09:51:36Z",
+      "mergedAt": null,
+      "additions": 43,
+      "deletions": 71
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABSTReQA",
+      "title": "contracts-bedrock: require the standard ZK game durations in StandardValidator",
+      "author": "digorithm",
+      "number": 24468,
+      "body": "The standard values are 4 days (`maxChallengeDuration`) and 3 days (`maxProveDuration`). 3 days covers worst-case proving for the 2-chain interop set. The values may change in a later release; that is a change to the two constants and the test fixtures.\n\nNo check required sensible ZK game durations. The StandardValidator, the OPCM and op-deployer only bound them to `0 < d <= type(uint32).max`, so a chain with a 1 second challenge window, or a prove window longer than L1 blob retention, passed standard validation.\n\nThe StandardValidator now reports `ZKDG-90` or `ZKDG-100` unless the durations equal the standard values, as it already does for the fault dispute game's `maxClockDuration`. The two values sum to 7 days, below the 18 day blob retention window. This changes the validator only: the OPCM and op-deployer keep the uint32 bound and `ZKDisputeGame` is untouched, so a non-standard chain can still choose other durations.\n\nThe `DeployConfig` and op-devstack defaults stay at 7 days. The `DeployConfig` fields have no reader, and nothing runs the validator on a devstack ZK game.\n\nThe edited `OPContractsManagerV2_Upgrade_Test` tests run only as fork tests. I did not run them locally; CI is their first run.\n\nDismissed review findings:\n- The mismatch tests use one non-standard value each. A second value on the other side was suggested; one value matches the fault dispute game sibling test.\n- The public docs still carry a TODO for the standard duration and bond values. Out of scope here, because the bonds are not set.\n\nCloses https://github.com/ethereum-optimism/proofs-team/issues/50\n\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-27T07:51:35Z",
+      "mergedAt": "2026-12-01T07:21:48Z",
+      "additions": 32,
+      "deletions": 52
+    }
+  ],
+  "codeChanges": {
+    "additions": 1996,
+    "deletions": 1967,
+    "files": 24,
+    "commitCount": 23
+  },
+  "completedItems": [
+    {
+      "title": "contracts-bedrock: require the standard ZK game durations in StandardValidator",
+      "prNumber": 24468,
+      "type": "other",
+      "body": "The standard values are 4 days (`maxChallengeDuration`) and 3 days (`maxProveDuration`). 3 days covers worst-case proving for the 2-chain interop set. The values may change in a later release; that is a change to the two constants and the t",
+      "files": [
+        "packages/contracts-bedrock/snapshots/semver-lock.json",
+        "packages/contracts-bedrock/src/L1/OPContractsManagerStandardValidator.sol",
+        "packages/contracts-bedrock/src/L1/opcm/StandardValidatorUtils.sol",
+        "packages/contracts-bedrock/test/L1/OPContractsManagerStandardValidator.t.sol",
+        "packages/contracts-bedrock/test/L1/opcm/OPContractsManagerV2.t.sol"
+      ]
+    },
+    {
+      "title": "kona-engine!: Specify followed consolidation and match op-node's safe-label rules",
+      "prNumber": 24489,
+      "type": "other",
+      "body": "Stacked on #24005, part of #23911. Please merge into `einar/23911-delegated-cross-safe` with a merge or rebase merge, not a squash, so the commits stay visible.\n\n## What\n\nkona-node's followed consolidation (Light CL mode, `--l2-follow-sourc",
+      "files": [
+        "docs/public-docs/node-operators/kona-node/configuration.mdx",
+        "docs/public-docs/node-operators/kona-node/design/engine.mdx",
+        "rust/kona/crates/node/engine/src/lib.rs",
+        "rust/kona/crates/node/engine/src/request.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/derived.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/error.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/followed.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/mod.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/source_safe_heads.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/task.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/test_helpers.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/mod.rs",
+        "rust/kona/crates/node/engine/src/test_utils/misc.rs",
+        "rust/kona/crates/node/engine/src/test_utils/mod.rs",
+        "rust/kona/crates/node/service/src/actors/derivation/delegated/actor.rs",
+        "rust/kona/crates/node/service/src/actors/derivation/delegated/tests.rs",
+        "rust/kona/crates/node/service/src/actors/engine/queue_tests.rs",
+        "rust/kona/crates/node/service/src/actors/engine/tests.rs"
+      ]
+    },
+    {
+      "title": "op-acceptance-tests: retry transient lookups in follow_l2 reorg Eventually loops",
+      "prNumber": 24486,
+      "type": "tests",
+      "body": "<!-- claude-slack-attribution -->\n_Requested via [Slack thread](https://oplabs-pbc.slack.com/archives/C03N11M0BBN/p1795839279458329)_\n\n**Before:** `TestFollowL2_ReorgRecovery` called fail-fast DSL getters (`L2ELB.BlockRefByLabel(eth.Safe)`,",
+      "files": [
+        "op-acceptance-tests/tests/sync/follow_l2/sync_test.go"
+      ]
+    }
+  ],
+  "topContributors": [
+    {
+      "username": "sebastianst",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2607372?u=b72d05409d41d8654c6c8c7c174d8534297757dd&v=4",
+      "totalScore": 65.09682370864715,
+      "prScore": 59.75682370864715,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "geoknee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
+      "totalScore": 56.90079888026305,
+      "prScore": 24.06079888026305,
+      "issueScore": 0,
+      "reviewScore": 32.5,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "PUNZIWARS",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/276874173?u=1b57541ff3096c039ef746db11803fa8c2712b2f&v=4",
+      "totalScore": 50.06130120661326,
+      "prScore": 50.06130120661326,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "karlfloersch",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/706123?u=7139cab162926014e8b6dcbf7dc5dee2e4708cbc&v=4",
+      "totalScore": 43.5437738965761,
+      "prScore": 43.5437738965761,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "its-everdred",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1020682?u=ef69e13586ebc33960d4aa1bf7ef3938bebd59a3&v=4",
+      "totalScore": 40.18300423588971,
+      "prScore": 31.183004235889715,
+      "issueScore": 0,
+      "reviewScore": 9,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "falcorocks",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
+      "totalScore": 20.538573590279974,
+      "prScore": 20.538573590279974,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nonsense",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/50459?u=5dec4acc1aaa51471b718aa578918f3f0970282c&v=4",
+      "totalScore": 14,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 14,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "digorithm",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/3484025?u=ba44cbc19627007c99a16ee3741044560ce916c7&v=4",
+      "totalScore": 7.779949357461536,
+      "prScore": 7.779949357461536,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "tremarkley",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/15234569?u=b2a30602eb3a6a6fbd8e7b2ee2eef68888738704&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "raffaele-oplabs",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "aakoshh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
+      "totalScore": 4.7,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 4.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "jelias2",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/19310318?u=5379d59e88f8cb95ef750ee49504db394d84ad5a&v=4",
+      "totalScore": 2,
+      "prScore": 0,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "Mannan-Goyal",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/72966340?u=e274b033cf53c84f69516be8a409bb2e1a9100b5&v=4",
+      "totalScore": 2,
+      "prScore": 0,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "yashvardhan-kukreja",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    }
+  ],
+  "newPRs": 5,
+  "mergedPRs": 3,
+  "newIssues": 2,
+  "closedIssues": 1,
+  "activeContributors": 22
+}

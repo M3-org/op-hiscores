@@ -5,20 +5,495 @@
     "intervalType": "day"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-11-30 to 2026-12-01, ethereum-optimism/optimism had 0 new PRs (0 merged), 0 new issues, and 0 active contributors.",
-  "topIssues": [],
-  "topPRs": [],
+  "overview": "From 2026-11-30 to 2026-12-01, ethereum-optimism/optimism had 14 new PRs (11 merged), 1 new issues, and 30 active contributors.",
+  "topIssues": [
+    {
+      "id": "I_kwDODjvEJM8AAAABjjnmCw",
+      "title": "op-challenger submits UNFINISHED execution-root claim at split boundary",
+      "author": "0xamu",
+      "number": 24478,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Summary\n\nAt the output-to-execution split boundary, `op-challenger` may create an `attack` move whose claim has VM status `UNFINISHED` (`0x03`). The current `FaultDisputeGame` contract rejects that execution-root status for an attack; it requires `INVALID` (`0x01`) or `PANIC` (`0x02`). This prevents the game from entering execution bisection and reaching `step`.\n\n## Minimal regression test\n\nOn `develop` commit `a9f702fedcf6cc971b36d41e062685425de35050`, add the following test under `op-challenger/game/fault/solver`:\n\n```go\nfunc TestExecutionRootAttackUsesInvalidStatus(t *testing.T) {\n    maxDepth := types.Depth(4)\n    splitDepth := types.Depth(3)\n    claimBuilder := faulttest.NewAlphabetClaimBuilder(t, big.NewInt(0), maxDepth)\n    game := claimBuilder.GameBuilder().Game\n    claim := claimBuilder.CreateLeafClaim(big.NewInt(0))\n    claim.Position = types.NewPosition(splitDepth, big.NewInt(0))\n\n    solver := newClaimSolver(maxDepth, unfinishedTraceAccessor{})\n    move, err := solver.attack(context.Background(), game, claim)\n\n    require.NoError(t, err)\n    require.Equal(t, byte(0x01), move.Value[0])\n}\n\n// unfinishedTraceAccessor.Get returns common.Hash{0x03}.\n```\n\nCurrent result:\n\n```text\nexpected: 0x01\nactual  : 0x03\n```\n\nThe generic solver path is:\n\n```go\nposition := claim.Attack()\nvalue, err := s.trace.Get(ctx, game, claim, position)\n```\n\nIt has no split-boundary status handling. `NewSplitProviderSelector` switches to the bottom trace provider at `splitDepth + 1`, but does not translate a normal unfinished VM state into an execution-root status claim.\n\n## Expected behavior\n\nFor an attack that creates the root of an execution-bisection subgame, the challenger should produce a claim accepted by `FaultDisputeGame._verifyExecBisectionRoot`: `INVALID` or `PANIC`. A defend at the equivalent valid branch should produce `VALID`.\n\n## Impact\n\nThe challenger successfully generates the VM trace, but transaction gas estimation reverts with `UnexpectedRootClaim(bytes32)` before the move is published. The dispute remains stuck at the split boundary and cannot reach a MIPS/Cannon `step`.\n\n## Suggested direction\n\nMake the output-to-execution trace adapter or solver aware of the `splitDepth + 1` execution-root semantics, rather than forwarding the raw `UNFINISHED` trace commitment unchanged.",
+      "createdAt": "2026-11-29T16:22:57Z",
+      "closedAt": "2026-11-30T04:38:02Z",
+      "state": "CLOSED",
+      "commentCount": 1
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABjz-Peg",
+      "title": "kona-engine: Insert only gossiped blocks that extend the unsafe head",
+      "author": "aakoshh",
+      "number": 24485,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Problem\n\nkona-node makes every gossiped block its unsafe head, whether or not the block's parent is the current unsafe head. The network actor forwards every validated block to the engine (`rust/kona/crates/node/service/src/actors/network/actor.rs`), and `insert_payload` inserts it and sends a forkchoice update with it as `head`. It never checks the parent and leaves the safe labels alone (`rust/kona/crates/node/engine/src/task_queue/tasks/insert/task.rs`).\n\nSo a block on another branch moves the unsafe head to that branch, and nothing records that the blocks below it changed:\n\n- **While the execution layer is in sync,** it refuses the update when the safe head isn't an ancestor of the new head, and the engine resets.\n- **While the execution layer answers `SYNCING`,** it checks nothing. The local-safe and safe labels stay on the abandoned branch, or end up above the unsafe head. The consolidate task then has to infer that from the next safe heads it gets. In Light CL mode it has a defensive check for a stale safe head, and a separate path for labels out of order.\n- **After a reorg,** a late gossiped block that builds on the abandoned chain is inserted again. It either moves the unsafe head back to that chain, and the next consolidation reorgs again, or its forkchoice update is refused and the engine resets. op-node hit the same oscillation on light sequencers (#21964).\n\n## How op-node does it\n\nop-node only applies a queued unsafe payload whose parent is the unsafe head, at the next height (`onForkchoiceUpdate`, `op-node/rollup/engine/engine_controller.go`). It keeps the others queued until they apply or are dropped, and fills gaps by asking for the missing blocks. A sequencer's own payload whose parent is no longer the unsafe head is dropped (`ProcessPayload`, `op-node/rollup/engine/payload_process.go`). So op-node's unsafe chain only switches branch where the safe labels are set too: derivation, the follow-source reorg, or a reset.\n\n## Proposal\n\n- Insert a gossiped block only if its parent is the unsafe head. Keep a non-adjacent block until it applies, or drop it, as op-node's unsafe payload queue does.\n- Leave branch switches to the paths that also set the safe labels: consolidation, follow-source and reset.\n- Then drop the consolidate task's defensive handling of a stale safe head and of out-of-order labels in Light CL mode. That's being documented and refactored in #24005 and its follow-up.\n\n## Testing\n\n- An engine test: a gossiped block whose parent isn't the unsafe head leaves the labels unchanged and sends no forkchoice update.\n- A test that a late block on an abandoned branch, after a consolidation reorg, doesn't move the unsafe head back.\n- The kona acceptance tests that cover unsafe reorgs and follow-source still pass.\n",
+      "createdAt": "2026-11-30T14:12:25Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    }
+  ],
+  "topPRs": [
+    {
+      "id": "PR_kwDODjvEJM8AAAABTDHbRA",
+      "title": "kona-engine!: Specify followed consolidation and match op-node's safe-label rules",
+      "author": "aakoshh",
+      "number": 24489,
+      "body": "Stacked on #24005, part of #23911. Please merge into `einar/23911-delegated-cross-safe` with a merge or rebase merge, not a squash, so the commits stay visible.\n\n## What\n\nkona-node's followed consolidation (Light CL mode, `--l2-follow-source`) now reads top-down against a written spec, and its safe-label rules match op-node's `FollowSource` again.\n\n- **The rules are written down.** The module docs of `consolidate::followed` specify the behaviour as three scenarios, by where the source's local-safe head sits: ahead of the unsafe head, between the local-safe and unsafe heads, or behind the local-safe head. Each has a small diagram and a table from what kona finds to what the labels become: 13 rows in all, each with an ID.\n- **The code follows the spec.** `execute_followed` branches once, on the same three scenarios, into `source_ahead`, `gossip_ahead` and `source_behind`. Each is a few lines ending in a named outcome: `reorg`, `move_unsafe_head_to_source` or `move_local_safe_to_source`. One function, `SourceSafeHeads::cross_safe_update`, decides the safe label in every scenario, and never knowingly breaks `finalized ≤ safe ≤ local-safe ≤ unsafe`. The followed path is 9 functions in about 290 lines of code. Before, both modes shared one 650-line task body of 27 functions.\n- **The tests follow the spec.** Each followed test's doc cites the row it covers, e.g. \"Scenario 2a: `F = 5`, `CS = 7`, `LS = 9`, `U = 20`, `CS' = 8`, `LS' = 10`. `LS = 10` and `CS = 8`.\" A reviewer can check any row against its code and its test.\n- **Derived mode is out of the way.** It moved to its own file, `derived.rs`, as is, so a change to followed mode no longer touches it.\n- **The logs say why.** A reorg's warning says how kona found the chains differ, and each label update says which labels moved and where the engine's labels are now.\n- **It behaves like op-node.** A kona-node and an op-node following the same source end with the same labels, and recover from a faulty source the same way: the execution layer refuses the update, and the engine resets.\n\n### Behaviour changes\n\nFive, each in its own commit, with the tests changed first:\n\n- The source's cross-safe head moves the safe label only when it is higher, as in op-node. kona no longer looks it up in the execution layer, and no longer repairs a stale safe label in place. #24005 added both, op-node has neither, and the engine reset recovers the same labels. See Caveats.\n- A sync status whose local-safe or cross-safe head is below kona's finalized head, or conflicts with it, is skipped up front.\n- A source block right after the unsafe head's height, whose parent isn't the unsafe head, reorgs.\n- When the source's local-safe head is further up than the unsafe head, a lower cross-safe head keeps the safe label, as in op-node. This no longer depends on whether the execution layer holds the safe label.\n- kona never sets the safe label above the new local-safe label. With labels out of order, it takes the source's cross-safe head instead. Below the unsafe head, kona used to keep a safe label above the new local-safe label.\n\nFor operators:\n\n- Log and error messages of the followed path say \"source\" instead of \"delegated\", and say why the labels changed, as above. The warning on every sync status while the execution client syncs is gone.\n- Three corner cases now recover through the execution layer refusing the forkchoice update and an engine reset, as in op-node, instead of in place: a faulty source, a stale safe label, and kona's finalized head moving while a sync status is processed.\n\n## Why\n\n#24005's delegated path couldn't be reviewed with confidence. The decision was spread over about 20 helpers in a task body shared with derivation, which branched on the input in about 15 places. It also did more than op-node's `FollowSource`, with no written rules to check it against, so a reviewer couldn't tell an intended rule from an accident.\n\n## How\n\n- The commits go spec docs → test annotations → split into `derived` and `followed` → renames → behaviour changes. The refactor commits leave the tests unchanged, which is the evidence that they don't change behaviour.\n- `ConsolidateTask` stays one task, which branches on its input once, in `execute`. Followed and derived mode never change at runtime, so separate engine tasks would add an `EngineTask` variant, a request, actor and client-trait changes, and one always-dead variant per node.\n\n## Caveats\n\n- **Dropping the cross-safe lookup and the stale-label repair.** #24005 added both, and op-node has neither: `FollowSource` only compares the cross-safe head's number (`L2BlockRefAdvances`). Without them, a faulty source's cross-safe head, or a stale safe label, reaches the execution layer. The execution layer refuses it, and the engine resets (`stale_safe_label_is_left_to_the_reset`). The cost is one reset and a briefly lower safe label instead of an in-place repair, and only when something is already wrong. We judged that not worth keeping them. They saved one reset in a state that is already faulty. In exchange, they cost an execution-layer lookup of the source's cross-safe head, and a second recovery path beside the reset that had to agree with it. They also made up much of the branching that made the path hard to follow.\n- **More reliance on the execution layer refusing an update.** The one case where that fallback fails is a source forked below kona's finalized block with all its heads above it. The execution layer makes the head canonical before refusing, so it ends up on the fork, and the reset then stops at `MismatchedFinalizedBlock`. #24065 fixes that.\n- **Integration testing.** The unit tests pin every row, including the refusal leading to `Reset`. The `follow_l2` acceptance tests (#23947) cover normal following and an L1 reorg on the source. The corner cases above go through the reset, which no acceptance run reaches without fault injection. #24007's end-to-end scenarios run the real actors against a strict Engine API mock, including reset recovery. They will be updated to these expectations in that PR, along with a new stale-safe-label scenario.\n\n## Alternatives\n\n- Separate engine tasks for the two modes: left for later. See How.\n- Review findings (`rust-code-reviewer`, `deletion-reviewer`):\n  - Fixed: the public docs (`configuration.mdx`, `design/engine.mdx`) still described the removed rules; the module docs on when kona asks the execution layer; leftover \"delegated\" wording; derived-mode logs in the followed path; a lookup filter whose height check always held.\n  - Dismissed: a stale safe label at the height of the source's cross-safe head, which kona would keep while the source is behind. With the execution layer having applied the last update, the safe label and the source's local-safe head are both on its chain, so at equal heights they are the same block.\n  - Left: test parameters left over from the removed cross-safe lookup, the finality check of the local-safe head that the cross-safe check implies, and the label-order check repeated in the derivation actor.\n- Skipped: `interop-reviewer`. No interop verification code changes, and the light CL checks no cross-chain messages itself.\n\n## Potential follow-ups\n\n- Rebase #24007 and #24065 onto this, with the updates described above.\n- #24485: insert only gossiped blocks that extend the unsafe head. The out-of-order label handling can then go.\n- Rename kona's remaining \"delegated\" names, in the derivation actor, its CLI args struct and the docs, to follow source or Light CL.\n- Followed tests: state the expected labels in absolute terms, as the test docs do, instead of applying an update to the initial state. Drop the test parameters left over from the removed cross-safe lookup.\n- Look up blocks with `eth_getHeaderByNumber` (alloy's `get_header_by_number`) where only the hash is needed, across the engine's sync, finalize and followed paths, instead of a block with its transaction hashes.\n- `configuration.mdx`: under interop, the source must be an op-supernode. Also say why the separate local-safe head matters: the batcher reads it.\n\nBREAKING CHANGE: for users of the `kona-engine` crate, `ConsolidateTask::consolidate` is removed, so run the task through `ExecutableEngineTask::execute`. `ConsolidateTaskError::FailedToFetchDelegatedSafeBlock` is now `FailedToFetchSourceSafeBlock`. #24005's `DelegatedSafeHeads` (`try_new`, `safe_head`) and `ConsolidateInput::Delegated` are now `SourceSafeHeads` (`new`, `cross_safe_head`) and `ConsolidateInput::Followed`. Log and error messages of the followed path say \"source\" instead of \"delegated\".\n\n🤖 Co-created with Claude Opus 5.5\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-30T20:36:06Z",
+      "mergedAt": "2026-12-01T10:40:10Z",
+      "additions": 1947,
+      "deletions": 1912
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABTCO_EA",
+      "title": "kona-zkvm-canary!: execute the consolidation with log-commitment batches",
+      "author": "wwared",
+      "number": 24488,
+      "body": "The zkVM canary ran the consolidation without log-commitment batches. A message whose initiating block was below a local-safe head therefore took the receipts path, so the canary's consolidation PGU overstated what a proposal costs now that the proposer uses the table path. The canary now commits those blocks in one batch with the published log-commitment ELF and runs the consolidation with that batch. It reports the batch's PGU as `kona_zkvm_canary_report_pgu{mode=\"log_commitment\"}` and the batch count as `kona_zkvm_canary_log_commitment_batches`. Each batch adds about 1.1M PGU-equivalent of recursion work that PGU does not count (`docs/ai/kona-sp1-proof-limits.md`); the issue's ~1.2M also counts the 84K PGU `verify_sp1_proof` call, which PGU already includes. A log-stage failure is `input_error`, or `timeout` at the deadline, never a correctness outcome. Closes https://github.com/ethereum-optimism/proofs-team/issues/30.\r\n\r\nBREAKING CHANGE: `KONA_ZKVM_CANARY_PRESTATES_URL` must name a `.range.bin.gz` file. The canary also loads the `.log.bin.gz` ELF that CI publishes beside it, and startup fails for any other name; the production `develop.range.bin.gz` already conforms.",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-30T19:35:35Z",
+      "mergedAt": null,
+      "additions": 805,
+      "deletions": 315
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABS6tiTQ",
+      "title": "kona-node,kona-genesis,kona-cli!: apply the fork override flags",
+      "author": "nonsense",
+      "number": 24481,
+      "body": "kona-node parses its fork override flags but never applies them. An operator who schedules a fork with `--<fork>-override` or `KONA_NODE_OVERRIDE_<FORK>` gets a node that starts normally and keeps the old rules at the activation time, while op-node switches. kona-node now applies the overrides to the rollup config before anything reads it, as op-node does, so the \"Hardfork schedule\" startup line and every component see the overridden schedule.\n\nAs in op-node, the override flags also take op-node's names (`--override.<fork>`, `--override.pectrablobschedule`, `--override.keep-karst-upgrade-gas`) and may follow the `node` subcommand. kona-node now also runs op-node's fork-order check on the loaded config and refuses to start on a misordered schedule. Overrides are how a misordered schedule reaches the node from the CLI, and without the check kona's fork fallbacks would quietly activate every unscheduled earlier fork at the override's time, where op-node refuses to start. The check skips Regolith when it is unset: op-node sets Regolith to genesis for registry chains but kona leaves it unset, so a line-for-line port rejects every registry chain. A kona-registry test runs the check over every bundled config.\n\n`OP_NODE_OVERRIDE_*` env vars are not read yet; reading op-node's env names is a separate change across all kona-node flags. For the same reason one review finding is not addressed here: an empty `KONA_NODE_OVERRIDE_*` value fails startup where op-node ignores an empty value. That is already true of every kona-node environment variable; making the override flags `global` also applies it when the flag is given on the other side of `node`.\n\nThe new acceptance test runs a kona-node verifier whose rollup config omits Karst and gets it through `KONA_NODE_OVERRIDE_KARST`. With the previous kona-node its safe head stops at the block before activation, where op-reth rejects the pre-Karst payload with `Unsupported fork`.\n\nBREAKING CHANGE: a `KONA_NODE_OVERRIDE_*` variable or `--<fork>-override` flag that kona-node ignored until now takes effect on upgrade, so remove any override that does not match the chain's schedule before upgrading. kona-node now fails at startup on a rollup config or override that schedules a fork without its predecessor or before it, or, from Jovian on, at its predecessor's time after genesis; fix the schedule. `--keep-karst-upgrade-gas-override` takes its value only after `=` (`--keep-karst-upgrade-gas-override=true`), as op-node's flag does, and now also accepts `1`/`0`; the environment variable is unchanged. The kona-cli crate no longer exports `GlobalArgs`, `OverrideArgs` or the `CliError` variants they used; nothing used them, and no published kona-cli version contains them.\n\nCloses https://github.com/ethereum-optimism/protocol-team/issues/600\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-30T11:37:01Z",
+      "mergedAt": null,
+      "additions": 612,
+      "deletions": 381
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABSK05kw",
+      "title": "Fix translation drift",
+      "author": "mintlify",
+      "number": 24452,
+      "body": "## Summary\nSyncs Korean (`ko`) docs with English changes merged between 2026-11-24 and 2026-11-26.\n\n## Changes\n- New ko pages: `notices/upgrade-22`, `op-stack/zk-proofs/interop-sets`, `snippets/zk-proofs-status` (ko ZK pages now import the ko snippet)\n- Moved ko `upgrade-21`, `subblocks`, `preconfirmation-architecture-transition` notices to `ko/notices/archive/` and updated links\n- Updated ko nav in `docs.json` (Upgrade 22, removed archived notices, added interop-sets)\n- Applied content updates to ko ZK proofs, zk-proposer, migrate-to-zk-proofs, op-deployer init, interop-prep, Lagoon hardfork, and related pages",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-26T17:10:34Z",
+      "mergedAt": "2026-11-30T17:26:23Z",
+      "additions": 553,
+      "deletions": 99
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABSPBCbg",
+      "title": "op-supernode: Check L1 canonicality in one batch request",
+      "author": "ajsutton",
+      "number": 24461,
+      "body": "The interop L1 consistency check made one `eth_getBlockByNumber` call for each L1 head that is not in its finalized cache. Each round therefore made one round trip per chain. Each head was also read at a different time, so the L1 RPC could answer them from different views of the chain.\n\nThe check now sends all uncached heads in one batch request. This removes the extra round trips and makes it much more likely that one view answers all heads. Nodes do not guarantee that a batch is atomic, so this is an optimisation and not a consistency guarantee.\n\nNo change to user-visible behaviour is expected. An L1 RPC that rejects batch requests now makes the check fail with an error, so interop stops making progress on that endpoint.\n\n`BlockRefsByNumbers` does not split the request by `MaxRequestsPerBatch`. The doc comment says so, and callers must keep the list small. The supernode sends at most one head per chain. A review suggested splitting the request, but splitting would undo the single-request benefit for no current caller.\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-26T23:41:33Z",
+      "mergedAt": "2026-11-30T21:10:59Z",
+      "additions": 366,
+      "deletions": 53
+    }
+  ],
   "codeChanges": {
-    "additions": 0,
-    "deletions": 0,
-    "files": 0,
-    "commitCount": 0
+    "additions": 1144,
+    "deletions": 447,
+    "files": 68,
+    "commitCount": 62
   },
-  "completedItems": [],
-  "topContributors": [],
-  "newPRs": 0,
-  "mergedPRs": 0,
-  "newIssues": 0,
-  "closedIssues": 0,
-  "activeContributors": 0
+  "completedItems": [
+    {
+      "title": "ci: remove the publish-contract-artifacts job",
+      "prNumber": 24236,
+      "type": "other",
+      "body": "## Summary\n\nRemoves the CircleCI job that publishes contract artifacts to the `oplabs-contract-artifacts` GCS bucket.\n\nNothing internal reads that bucket. Production deploys use the contracts bundled in the op-deployer release binary. Devne",
+      "files": [
+        ".circleci/config.yml",
+        ".circleci/continue/main.yml",
+        ".circleci/routing.yml",
+        ".circleci/scripts/compute-workflow-conditions.sh",
+        ".circleci/scripts/test-decision-tree.sh",
+        "op-deployer/pkg/deployer/artifacts/cmd/mktar/main.go",
+        "op-deployer/pkg/deployer/artifacts/locator.go",
+        "packages/contracts-bedrock/scripts/ops/calculate-checksum.sh",
+        "packages/contracts-bedrock/scripts/ops/publish-artifacts.sh"
+      ]
+    },
+    {
+      "title": "op-conductor,op-service: add configurable HTTP body limit for large execution payloads",
+      "prNumber": 24444,
+      "type": "other",
+      "body": "> **Re-raise of #18693** by @zjg555543 (OKX), which was closed without being merged. This PR carries the original commits unchanged, with the original authorship kept. All credit goes to the original author. The description below is copied ",
+      "files": [
+        "op-conductor/conductor/config.go",
+        "op-conductor/conductor/config_test.go",
+        "op-conductor/conductor/service.go",
+        "op-conductor/conductor/service_test.go",
+        "op-conductor/flags/flags.go",
+        "op-devstack/sysgo/singlechain_variants.go",
+        "op-e2e/system/conductor/sequencer_failover_setup.go",
+        "op-service/rpc/handler.go",
+        "op-service/rpc/handler_options.go",
+        "op-service/rpc/handler_test.go"
+      ]
+    },
+    {
+      "title": "op-supernode: Check L1 canonicality in one batch request",
+      "prNumber": 24461,
+      "type": "other",
+      "body": "The interop L1 consistency check made one `eth_getBlockByNumber` call for each L1 head that is not in its finalized cache. Each round therefore made one round trip per chain. Each head was also read at a different time, so the L1 RPC could ",
+      "files": [
+        "op-service/sources/eth_client.go",
+        "op-service/sources/eth_client_test.go",
+        "op-service/sources/l1_client.go",
+        "op-supernode/supernode/activity/interop/checker.go",
+        "op-supernode/supernode/activity/interop/checker_test.go",
+        "op-supernode/supernode/activity/interop/interop_test.go"
+      ]
+    },
+    {
+      "title": "Fix translation drift",
+      "prNumber": 24452,
+      "type": "bugfix",
+      "body": "## Summary\nSyncs Korean (`ko`) docs with English changes merged between 2026-11-24 and 2026-11-26.\n\n## Changes\n- New ko pages: `notices/upgrade-22`, `op-stack/zk-proofs/interop-sets`, `snippets/zk-proofs-status` (ko ZK pages now import the ",
+      "files": [
+        "docs/public-docs/docs.json",
+        "docs/public-docs/ko/app-developers/guides/transactions/integrating-subblocks.mdx",
+        "docs/public-docs/ko/chain-operators/guides/configuration/zk-challenger.mdx",
+        "docs/public-docs/ko/chain-operators/guides/configuration/zk-proposer.mdx",
+        "docs/public-docs/ko/chain-operators/guides/features/subblocks-guide.mdx",
+        "docs/public-docs/ko/chain-operators/tools/op-deployer/usage/init.mdx",
+        "docs/public-docs/ko/chain-operators/tutorials/merge-shared-dispute-game.mdx",
+        "docs/public-docs/ko/chain-operators/tutorials/migrate-to-zk-proofs.mdx",
+        "docs/public-docs/ko/chain-operators/tutorials/upgrade-chain-to-super-roots.mdx",
+        "docs/public-docs/ko/chain-operators/tutorials/zk-prestate.mdx",
+        "docs/public-docs/ko/notices/archive/index.mdx",
+        "docs/public-docs/ko/notices/archive/preconfirmation-architecture-transition.mdx",
+        "docs/public-docs/ko/notices/archive/subblocks.mdx",
+        "docs/public-docs/ko/notices/archive/upgrade-21.mdx",
+        "docs/public-docs/ko/notices/index.mdx",
+        "docs/public-docs/ko/notices/interop-prep.mdx",
+        "docs/public-docs/ko/notices/upgrade-22.mdx",
+        "docs/public-docs/ko/op-stack/bridging/withdrawal-flow.mdx",
+        "docs/public-docs/ko/op-stack/components/op-zk-proposer.mdx",
+        "docs/public-docs/ko/op-stack/features/subblocks.mdx",
+        "docs/public-docs/ko/op-stack/interop/index.mdx",
+        "docs/public-docs/ko/op-stack/protocol/hardforks/lagoon.mdx",
+        "docs/public-docs/ko/op-stack/protocol/network-upgrades.mdx",
+        "docs/public-docs/ko/op-stack/security/pause.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/components.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/explainer.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/index.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/interop-sets.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/proof-system.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/reference.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/security.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/zk-dispute-game.mdx",
+        "docs/public-docs/ko/snippets/generated/hardforks/lagoon.mdx",
+        "docs/public-docs/ko/snippets/zk-proofs-status.mdx"
+      ]
+    },
+    {
+      "title": "docs: add the Upgrade 22 Cantina security review",
+      "prNumber": 24450,
+      "type": "docs",
+      "body": "Adds Cantina's final report for Upgrade 22 to the published security reviews, with its README row. The review ran from November 5 to 16 on commit a0938e6c (`op-contracts/v10.0.0-rc.1`), which `op-contracts/v10.0.0` contains. It found 5 low-",
+      "files": [
+        "docs/security-reviews/2026_11-U22-Cantina.pdf",
+        "docs/security-reviews/README.md"
+      ]
+    },
+    {
+      "title": "ops: retry downloads in install_mise.sh",
+      "prNumber": 24490,
+      "type": "other",
+      "body": "A transient HTTP error from GitHub releases fails the reproducible kona prestate build (`cannon-prestate`), because the `kona-build-env` stage installs mise with `ops/scripts/install_mise.sh`, whose downloads don't retry:\n\n```\ncurl: (22) Th",
+      "files": [
+        "ops/scripts/install_mise.sh"
+      ]
+    },
+    {
+      "title": "images: bump factory workflow pin",
+      "prNumber": 24487,
+      "type": "other",
+      "body": "## Summary\n\n- Pin the unified image workflow to the current factory revision.\n- Keep the existing provenance and artifact metadata permissions.\n- Make the complete SPDX inventory artifact and its published digest metadata available from ima",
+      "files": [
+        ".github/workflows/build-images.yaml"
+      ]
+    },
+    {
+      "title": "github: assign Chainguard files to Cloud Security",
+      "prNumber": 24484,
+      "type": "other",
+      "body": "## Summary\nAssigns files under `/.github/chainguard/` to `@ethereum-optimism/cloud-security` in CODEOWNERS.\n\n## Validation\n- `git diff --check`\n- Signed commit verified locally.\n",
+      "files": [
+        ".github/CODEOWNERS"
+      ]
+    },
+    {
+      "title": "renovate: restrict caller to this repository",
+      "prNumber": 24483,
+      "type": "other",
+      "body": "Renovate runs only on the default branch in this repository. The caller job is repository-guarded and pins the shared workflow to `6e7f689a68004a095366844b0baa07275c3838ec`; token trust is handled by the shared exchange. The existing schedu",
+      "files": [
+        ".github/chainguard/renovate.sts.yaml",
+        ".github/workflows/renovate.yaml"
+      ]
+    },
+    {
+      "title": "ci: grant artifact metadata permission",
+      "prNumber": 24482,
+      "type": "other",
+      "body": "Pin the reusable image workflow to factory commit a5930ce and grant artifact-metadata: write to the caller job. This lets the publish jobs write artifact metadata under GitHub Actions permissions.",
+      "files": [
+        ".github/workflows/build-images.yaml"
+      ]
+    },
+    {
+      "title": "rust: fix RUSTSEC-2026-0620 failure in rust-deny-advisories",
+      "prNumber": 24480,
+      "type": "bugfix",
+      "body": "<!-- claude-slack-attribution -->\n_Requested via [Slack thread](https://oplabs-pbc.slack.com/archives/C03N11M0BBN/p1796011396314699)_\n\n**Before:** the scheduled `rust-deny-advisories` job fails on develop every weekday on RUSTSEC-2026-0620 ",
+      "files": [
+        "rust/Cargo.lock",
+        "rust/deny.toml"
+      ]
+    }
+  ],
+  "topContributors": [
+    {
+      "username": "falcorocks",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
+      "totalScore": 198.58810481768236,
+      "prScore": 198.58810481768236,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "wwared",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
+      "totalScore": 83.61077389657609,
+      "prScore": 37.1107738965761,
+      "issueScore": 0,
+      "reviewScore": 46.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "mds1",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
+      "totalScore": 63.49726836660554,
+      "prScore": 58.49726836660554,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "aakoshh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
+      "totalScore": 61.5437738965761,
+      "prScore": 59.5437738965761,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "Wazabie",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
+      "totalScore": 55.59308004091015,
+      "prScore": 55.59308004091015,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "claude",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/1236702?v=4",
+      "totalScore": 54.56684631185576,
+      "prScore": 54.36684631185576,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "sebastianst",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2607372?u=b72d05409d41d8654c6c8c7c174d8534297757dd&v=4",
+      "totalScore": 50.508793079863196,
+      "prScore": 27.008793079863196,
+      "issueScore": 0,
+      "reviewScore": 23.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nonsense",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/50459?u=5dec4acc1aaa51471b718aa578918f3f0970282c&v=4",
+      "totalScore": 47.13968603328287,
+      "prScore": 47.13968603328287,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "raffaele-oplabs",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
+      "totalScore": 45,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 45,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "jelias2",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/19310318?u=5379d59e88f8cb95ef750ee49504db394d84ad5a&v=4",
+      "totalScore": 41.93336510759099,
+      "prScore": 41.93336510759099,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "digorithm",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/3484025?u=ba44cbc19627007c99a16ee3741044560ce916c7&v=4",
+      "totalScore": 36.621784343255754,
+      "prScore": 26.281784343255755,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "joshklop",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/31332481?v=4",
+      "totalScore": 23.84,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 23.5,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "hdcesario-op",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/253914476?u=28d1b8b0573730d6a3f984d74672ed9521531aa3&v=4",
+      "totalScore": 11.5,
+      "prScore": 0,
+      "issueScore": 2,
+      "reviewScore": 9.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "geoknee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
+      "totalScore": 10,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "bitwiseguy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
+      "totalScore": 9,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "maurelian",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/23033765?u=2e7a6d419d3bcf8c495155dad1fd1c7575eab951&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "mamacmark23-bot",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/348454003?v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "ZakAyesh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/44901995?u=4dad258f3251b54cf1513748b7361b5d7c92db6d&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "op-will",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/232669456?u=5f04beb08c95d47f6fdb538cfef7082c68d07b9d&v=4",
+      "totalScore": 4.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "yashvardhan-kukreja",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "mintlify",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "lake-dunamu",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/258745035?v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    }
+  ],
+  "newPRs": 14,
+  "mergedPRs": 11,
+  "newIssues": 1,
+  "closedIssues": 1,
+  "activeContributors": 30
 }

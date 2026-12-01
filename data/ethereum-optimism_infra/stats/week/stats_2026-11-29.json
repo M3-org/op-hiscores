@@ -5,17 +5,321 @@
     "intervalType": "week"
   },
   "repository": "ethereum-optimism/infra",
-  "overview": "From 2026-11-29 to 2026-12-06, ethereum-optimism/infra had 0 new PRs (0 merged), 0 new issues, and 0 active contributors.",
-  "topIssues": [],
-  "topPRs": [],
+  "overview": "From 2026-11-29 to 2026-12-06, ethereum-optimism/infra had 5 new PRs (5 merged), 1 new issues, and 20 active contributors.",
+  "topIssues": [
+    {
+      "id": "I_kwDOL-xLQ88AAAABj1PDzQ",
+      "title": "proxyd: add `auth` label to `proxyd_rpc_calls_total`",
+      "author": "hdcesario-op",
+      "number": 823,
+      "repository": "ethereum-optimism/infra",
+      "body": "`proxyd_rpc_calls_total` records one outcome per client call, including cache answers and proxyd's own rejections, but has no `auth` label, so per-key failure-share alerts can't use it.\n\nThe k8s alert `proxyd-rpc-error-share-high` (ethereum-optimism/k8s#15823) works around this with `proxyd_rpc_errors_total / (proxyd_rpc_forwards_total + rejections)`. That counts per backend attempt and misses cache-answered calls (~59% of calls on op-mainnet public), overstating the share.\n\n**Ask:** add `auth` to `rpcCallsTotal` in `proxyd/metrics.go`. errors/forwards already carry it, so the cardinality cost is known.\n\n**Then:** rewrite the k8s rule as a `proxyd_rpc_calls_total` ratio by `status_code`.\n",
+      "createdAt": "2026-11-30T15:17:24Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    }
+  ],
+  "topPRs": [
+    {
+      "id": "PR_kwDOL-xLQ88AAAABTHqteQ",
+      "title": "feat(proxyd): opt-in traffic tap that exports request, backend and consensus records",
+      "author": "karlfloersch",
+      "number": 824,
+      "body": "**Description**\n\nDraft, for discussion. CI is skipped on purpose (`[skip ci]`) until this is meant to ship.\n\nAdds an opt-in traffic tap to proxyd (`[traffic_tap]`, off by default). When enabled, proxyd exports NDJSON records of what it saw to an HTTP collector:\n\n- `request`: one per client JSON-RPC call (HTTP, and WebSocket messages on the RPC path) for the configured methods, with the params as the client sent them (before block-tag rewriting), who answered (`<group>/<backend>`, `cache` or `proxyd`), and for transaction submissions the hash and whether it was forwarded or rejected and by which check.\n- `attempt`: one per HTTP exchange with a backend, with timestamps: retries, failover hops, multicall legs, and consensus-poller calls. Client and poller attempts are switched independently, so a deployment can record only what each backend answered to the poller's `latest` / `safe` / `finalized` calls.\n- `consensus`: a consensus-aware group's view (what the tags are rewritten to, and the healthy set) whenever it changes.\n- `start`, `heartbeat`, `gap`, `stop`.\n\nThe motivation is a timestamped record of what backends answered and when, and of how requests were routed, for offline analysis and replay.\n\n**Design**\n\n- **It never affects a request.** Disabled, each hook is a nil check. Enabled, a hook builds a small struct referencing data proxyd already holds and does one non-blocking send into a queue bounded in records and bytes; a full queue drops and counts. Parsing, hashing, encoding, gzip and HTTP run on the tap's own goroutine, which recovers from panics. This follows the tx monitor's pattern.\n- **Loss is never silent.** Every record has a per-run sequence number; every number is either delivered or covered by exactly one `gap` record (queue full, collector failing, shutdown deadline).\n- **No client identity.** Client IPs, headers, user agents and path secrets are never recorded; `auth` is the configured alias only. The sink URL and backend URLs are not recorded either.\n- Results are recorded by identity by default (`{\"$block\": {number, hash, parentHash, timestamp}}` for blocks, a sha256 and size for other large values); params in full up to a size cap.\n\nThe README section \"Traffic tap\" has the record formats, the config keys are in `example.config.toml`.\n\n**Tests**\n\n- Unit tests: queue overflow and gap accounting, sink failures and retries, sequence continuity, body modes, heartbeats, clean stop, panic recovery.\n- Integration tests (mock backends and an httptest collector): multicall `eth_sendRawTransaction`, original vs rewritten params on a consensus-aware group, cache hits, filter rejections, poller-only mode, batches, a WebSocket submission, and a hanging or failing collector (client latency unchanged, gaps reported after recovery).\n- Benchmarks (`BenchmarkTap*`): a disabled hook is about 2 ns with 0 allocations; an enabled attempt hook about 200 ns with 0 allocations; an enabled request hook about 430 ns with 1 allocation.\n- Run locally: `go vet ./...`, `golangci-lint run ./...` (0 issues), `go test -count=1 -race ./...` (all packages pass). Also run by hand against a local anvil node behind a consensus-aware group: records were contiguous from `start` to `stop`, with poller attempts, consensus changes, rewritten params and a submitted transaction as expected.\n\nNot tested: the consensus-layer consensus mode (`consensus_aware_consensus_layer`) and `consensus_ha` with the tap enabled; shutdown with records still queued at the deadline (reason `shutdown`).\n\n**Additional context**\n\nKnown limits, documented in the README: WebSocket messages relayed to the backend's WebSocket (subscriptions) are not recorded; requests rejected before their JSON-RPC calls are parsed are not recorded; the tx monitor's block polls appear as `client` attempts with an empty `req_id`; the queue's byte bound is approximate for request records.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-12-01T03:01:12Z",
+      "mergedAt": null,
+      "additions": 3975,
+      "deletions": 17
+    },
+    {
+      "id": "PR_kwDOL-xLQ88AAAABSJtR3w",
+      "title": "feat(proxyd): resolve client IP behind trusted proxies, sample request logs",
+      "author": "hdcesario-op",
+      "number": 818,
+      "body": "**Description**\n\nproxyd keys its per-IP frontend rate limits, and logs `remote_ip`, using the leftmost `X-Forwarded-For` entry. Behind a proxy that appends to the header, that entry is whatever the caller sent, not the address the proxy saw. GCP Application Load Balancers append `CLIENT_IP,LOAD_BALANCER_IP` after any existing value.\n\n- New `[rate_limit] xff_trusted_hops` (default `0`, unchanged behaviour). When set to N, the client IP is the entry immediately left of the N proxy-appended entries, counted across all header lines. A header with N or fewer entries, or a selected entry that is not an IP, falls back to the connection's remote address. The resolved IP is used as the rate-limit key and `remote_ip`, and is what `strip_trailing_xff` backends receive. Other backends get the full chain: every non-empty header field, joined in order. Startup rejects it combined with `ip_header_override`.\n- New `[server] request_log_sample_rate` (default `0`). Logs that fraction of HTTP requests at info as `served RPC request`, with `remote_ip`, method label, HTTP status and duration. Requests rejected in authentication are included. WebSocket connection logs now include `remote_ip`.\n\nBehind GCP ALBs (GKE Gateway `gke-l7-regional-external-managed` / `gke-l7-rilb`), set `xff_trusted_hops = 1`.\n\n- New counter `proxyd_client_ip_fallbacks_total{reason}` (`header_too_short`, `invalid_entry`). It makes a hop count that does not match the proxy chain visible.\n\n**Hop count verification**\n\nA header-echo service in a dev cluster, routed through both shared gateway classes and called from a pod (pod IP `10.193.211.178`, egress `35.229.100.239`), received:\n\n| Gateway | Client sent | Backend received |\n|---|---|---|\n| `gke-l7-rilb` | nothing | `10.193.211.178,10.65.192.21` |\n| `gke-l7-rilb` | `192.0.2.77, 198.51.100.9` | `192.0.2.77, 198.51.100.9,10.193.211.178,10.65.192.21` |\n| `gke-l7-regional-external-managed` | nothing | `35.229.100.239,35.243.219.134` |\n| `gke-l7-regional-external-managed` | `192.0.2.77, 198.51.100.9` | `192.0.2.77, 198.51.100.9,35.229.100.239,35.243.219.134` |\n\nBoth classes keep the client's value and append exactly `CLIENT_IP,LOAD_BALANCER_IP` in a single field, so `1` is correct when the load balancer is the only hop. A CDN in front, such as a Cloudflare-proxied hostname, adds an entry, so the right value depends on the deployment. In netchef it is opt-in per network (ethereum-optimism/infrastructure-services#1810).\n\n**Tests**\n\n- `integration_tests/xff_trusted_hops_test.go`: requests whose client-supplied entries differ but whose trusted-position entry matches share one limit; a short header falls back to the peer address. Fails on `main` (200 where 429 is expected) and passes with this change.\n- `TestClientIP` (table), `TestClientIPMultipleHeaderLines` (including an empty first field), `TestHandleRPCSampledRequestLog`, `TestHandleRPCSampledRequestLogUnauthorized`, `TestValidateClientIPConfig` (including a `nan` sample rate), `TestPopulateContextForwardsFullXFFChain`.\n- `go test ./...` and `golangci-lint` 2.11.4 pass locally.\n\n**Additional context**\n\nThe setting is correct only if every request reaches proxyd through exactly N appending proxies. A caller that can reach proxyd directly, such as another pod via its ClusterIP Service, still chooses its own key. This is documented in the README.\n\n**Metadata**\n\n- Part of ethereum-optimism/core-team#3423\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-11-26T15:49:30Z",
+      "mergedAt": "2026-11-30T10:54:46Z",
+      "additions": 517,
+      "deletions": 24
+    },
+    {
+      "id": "PR_kwDOL-xLQ88AAAABS6-Jrg",
+      "title": "ci: grant artifact metadata permission",
+      "author": "falcorocks",
+      "number": 820,
+      "body": "Pin the reusable image workflow to factory commit a5930ce and grant artifact-metadata: write to the caller job. This lets the publish jobs write artifact metadata under GitHub Actions permissions.",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-11-30T11:55:26Z",
+      "mergedAt": "2026-11-30T12:01:17Z",
+      "additions": 2,
+      "deletions": 1
+    },
+    {
+      "id": "PR_kwDOL-xLQ88AAAABTL2gEw",
+      "title": "ci: require cloud-security review for .github/chainguard",
+      "author": "falcorocks",
+      "number": 825,
+      "body": "## Summary\nRequire cloud-security review for .github/chainguard.",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-12-01T09:03:18Z",
+      "mergedAt": "2026-12-01T09:14:43Z",
+      "additions": 1,
+      "deletions": 0
+    },
+    {
+      "id": "PR_kwDOL-xLQ88AAAABS9UE-w",
+      "title": "ci: update reusable image workflow",
+      "author": "falcorocks",
+      "number": 822,
+      "body": "Update the reusable image workflow revision to publish complete SBOM artifacts with image digest metadata. Retain the caller permissions required for image attestations and artifact metadata.",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-11-30T14:27:21Z",
+      "mergedAt": "2026-11-30T14:34:24Z",
+      "additions": 1,
+      "deletions": 1
+    }
+  ],
   "codeChanges": {
-    "additions": 0,
-    "deletions": 0,
-    "files": 0,
-    "commitCount": 0
+    "additions": 522,
+    "deletions": 43,
+    "files": 18,
+    "commitCount": 12
   },
-  "completedItems": [],
+  "completedItems": [
+    {
+      "title": "feat(proxyd): resolve client IP behind trusted proxies, sample request logs",
+      "prNumber": 818,
+      "type": "feature",
+      "body": "**Description**\n\nproxyd keys its per-IP frontend rate limits, and logs `remote_ip`, using the leftmost `X-Forwarded-For` entry. Behind a proxy that appends to the header, that entry is whatever the caller sent, not the address the proxy saw",
+      "files": [
+        "proxyd/CHANGELOG.md",
+        "proxyd/README.md",
+        "proxyd/backend.go",
+        "proxyd/backend_test.go",
+        "proxyd/config.go",
+        "proxyd/example.config.toml",
+        "proxyd/integration_tests/testdata/frontend_rate_limit_xff_hops.toml",
+        "proxyd/integration_tests/xff_trusted_hops_test.go",
+        "proxyd/metrics.go",
+        "proxyd/metrics_test.go",
+        "proxyd/proxyd.go",
+        "proxyd/proxyd_test.go",
+        "proxyd/server.go",
+        "proxyd/server_test.go"
+      ]
+    },
+    {
+      "title": "ci: require cloud-security review for .github/chainguard",
+      "prNumber": 825,
+      "type": "other",
+      "body": "## Summary\nRequire cloud-security review for .github/chainguard.",
+      "files": [
+        ".github/CODEOWNERS"
+      ]
+    },
+    {
+      "title": "ci: update reusable image workflow",
+      "prNumber": 822,
+      "type": "other",
+      "body": "Update the reusable image workflow revision to publish complete SBOM artifacts with image digest metadata. Retain the caller permissions required for image attestations and artifact metadata.",
+      "files": [
+        ".github/workflows/build-images.yaml"
+      ]
+    },
+    {
+      "title": "ci(renovate): centralize workflow policy",
+      "prNumber": 821,
+      "type": "other",
+      "body": "## Summary\n- Pin the Renovate caller to the shared workflow at [Factory revision `6e7f689a`](https://github.com/ethereum-optimism/factory/blob/6e7f689a68004a095366844b0baa07275c3838ec/.github/workflows/renovate.yaml).\n- Remove the repositor",
+      "files": [
+        ".github/chainguard/renovate.sts.yaml",
+        ".github/workflows/renovate.yaml"
+      ]
+    },
+    {
+      "title": "ci: grant artifact metadata permission",
+      "prNumber": 820,
+      "type": "other",
+      "body": "Pin the reusable image workflow to factory commit a5930ce and grant artifact-metadata: write to the caller job. This lets the publish jobs write artifact metadata under GitHub Actions permissions.",
+      "files": [
+        ".github/workflows/build-images.yaml"
+      ]
+    }
+  ],
   "topContributors": [
+    {
+      "username": "falcorocks",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
+      "totalScore": 219.12667840796234,
+      "prScore": 219.12667840796234,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "sebastianst",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2607372?u=b72d05409d41d8654c6c8c7c174d8534297757dd&v=4",
+      "totalScore": 115.60561678851035,
+      "prScore": 86.76561678851034,
+      "issueScore": 0,
+      "reviewScore": 28.5,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "wwared",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
+      "totalScore": 83.61077389657609,
+      "prScore": 37.1107738965761,
+      "issueScore": 0,
+      "reviewScore": 46.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "geoknee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
+      "totalScore": 66.90079888026305,
+      "prScore": 24.06079888026305,
+      "issueScore": 0,
+      "reviewScore": 42.5,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "aakoshh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
+      "totalScore": 66.2437738965761,
+      "prScore": 59.5437738965761,
+      "issueScore": 2,
+      "reviewScore": 4.5,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "mds1",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
+      "totalScore": 63.49726836660554,
+      "prScore": 58.49726836660554,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nonsense",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/50459?u=5dec4acc1aaa51471b718aa578918f3f0970282c&v=4",
+      "totalScore": 61.13968603328287,
+      "prScore": 47.13968603328287,
+      "issueScore": 0,
+      "reviewScore": 14,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "Wazabie",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
+      "totalScore": 55.59308004091015,
+      "prScore": 55.59308004091015,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "claude",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/1236702?v=4",
+      "totalScore": 54.56684631185576,
+      "prScore": 54.36684631185576,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "PUNZIWARS",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/276874173?u=1b57541ff3096c039ef746db11803fa8c2712b2f&v=4",
+      "totalScore": 50.06130120661326,
+      "prScore": 50.06130120661326,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "raffaele-oplabs",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
+      "totalScore": 50,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 50,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "digorithm",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/3484025?u=ba44cbc19627007c99a16ee3741044560ce916c7&v=4",
+      "totalScore": 44.40173370071729,
+      "prScore": 34.06173370071729,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "jelias2",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/19310318?u=5379d59e88f8cb95ef750ee49504db394d84ad5a&v=4",
+      "totalScore": 43.93336510759099,
+      "prScore": 41.93336510759099,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "karlfloersch",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/706123?u=7139cab162926014e8b6dcbf7dc5dee2e4708cbc&v=4",
+      "totalScore": 43.5437738965761,
+      "prScore": 43.5437738965761,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "its-everdred",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1020682?u=ef69e13586ebc33960d4aa1bf7ef3938bebd59a3&v=4",
+      "totalScore": 40.18300423588971,
+      "prScore": 31.183004235889715,
+      "issueScore": 0,
+      "reviewScore": 9,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "joshklop",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/31332481?v=4",
+      "totalScore": 23.84,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 23.5,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "hdcesario-op",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/253914476?u=28d1b8b0573730d6a3f984d74672ed9521531aa3&v=4",
+      "totalScore": 11.5,
+      "prScore": 0,
+      "issueScore": 2,
+      "reviewScore": 9.5,
+      "commentScore": 0,
+      "summary": null
+    },
     {
       "username": "LodosLawson",
       "avatarUrl": "https://avatars.githubusercontent.com/u/68427935?u=8fe751c1c0516799ce650f464f6bc6879ffd78c9&v=4",
@@ -27,11 +331,91 @@
       "summary": null
     },
     {
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 9.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "bitwiseguy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
+      "totalScore": 9,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "opgitgovernance",
       "avatarUrl": "https://avatars.githubusercontent.com/u/188376469?u=041d7b9060b2b1b5db7f8631b82745a46744bb7f&v=4",
       "totalScore": 5.068306144334055,
       "prScore": 5.068306144334055,
       "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "tremarkley",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/15234569?u=b2a30602eb3a6a6fbd8e7b2ee2eef68888738704&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "maurelian",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/23033765?u=2e7a6d419d3bcf8c495155dad1fd1c7575eab951&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "mamacmark23-bot",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/348454003?v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "ZakAyesh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/44901995?u=4dad258f3251b54cf1513748b7361b5d7c92db6d&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "op-will",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/232669456?u=5f04beb08c95d47f6fdb538cfef7082c68d07b9d&v=4",
+      "totalScore": 4.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "Mannan-Goyal",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/72966340?u=e274b033cf53c84f69516be8a409bb2e1a9100b5&v=4",
+      "totalScore": 2,
+      "prScore": 0,
+      "issueScore": 2,
       "reviewScore": 0,
       "commentScore": 0,
       "summary": null
@@ -47,6 +431,36 @@
       "summary": null
     },
     {
+      "username": "yashvardhan-kukreja",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
+      "totalScore": 0.4,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.4,
+      "summary": null
+    },
+    {
+      "username": "mintlify",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "lake-dunamu",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/258745035?v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
       "username": "kriss39",
       "avatarUrl": "https://avatars.githubusercontent.com/u/93033289?u=330db16b661de9dc530f3f9f5f7325c64a5a5887&v=4",
       "totalScore": 0.2,
@@ -57,9 +471,9 @@
       "summary": null
     }
   ],
-  "newPRs": 0,
-  "mergedPRs": 0,
-  "newIssues": 0,
+  "newPRs": 5,
+  "mergedPRs": 5,
+  "newIssues": 1,
   "closedIssues": 0,
-  "activeContributors": 0
+  "activeContributors": 20
 }
