@@ -5,7 +5,7 @@
     "intervalType": "day"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-12-01 to 2026-12-02, ethereum-optimism/optimism had 5 new PRs (3 merged), 2 new issues, and 22 active contributors.",
+  "overview": "From 2026-12-01 to 2026-12-02, ethereum-optimism/optimism had 18 new PRs (22 merged), 2 new issues, and 36 active contributors.",
   "topIssues": [
     {
       "id": "I_kwDODjvEJM8AAAABWGuwLA",
@@ -17,19 +17,19 @@
       "createdAt": "2026-10-09T12:53:48Z",
       "closedAt": "2026-12-01T10:25:06Z",
       "state": "CLOSED",
-      "commentCount": 1
+      "commentCount": 2
     },
     {
-      "id": "I_kwDODjvEJM8AAAABkHzmAA",
-      "title": "fault-proof: ecrecover precompile oracle result depends on L1 state under EIP-8151 (considered for Hegotá)",
-      "author": "Mannan-Goyal",
-      "number": 24500,
+      "id": "I_kwDODjvEJM7r9sal",
+      "title": "Migrate Interop upgrade transactions to NUT bundle",
+      "author": "maurelian",
+      "number": 19239,
       "repository": "ethereum-optimism/optimism",
-      "body": "## Problem\n\nThe fault proof program accelerates `ecrecover` through the precompile oracle: the kona client hints `0x01 ‖ gas 3000 ‖ input` and reads the matching type-6 key. kona-host computes the answer with revm and takes no L1 state (`rust/kona/bin/host/src/eth/precompiles.rs:56-74`). `MIPS64.step` reads whatever `PreimageOracle.loadPrecompilePreimagePart` stored (`PreimageOracle.sol:402-472`). That function is `external` with no access check, `staticcall`s L1's precompile and overwrites any earlier stored answer, so anyone can reload a key at any time.\n\nWith today's 0x01 a reload stores the same 33 bytes. EIP-8151 (Draft, Considered for Inclusion for Hegotá, not scheduled) makes 0x01 return empty output when the recovered account holds code other than a 7702 delegation indicator. EIP-8298 `SETCODEFROM` (also Considered for Inclusion) lets an EOA adopt such code, and the adoption cannot be undone.\n\n**The bug**: with both on L1, anyone can make the stored answer for an L2 `ecrecover` call differ from kona-host's.\n\n- After the recovered account adopts code, a reload by any account replaces the 33-byte answer (`01` + the address left-padded to 32 bytes) with 1 byte (status 1, no output). `preimagePartOk` stays true and the honest side can't restore the address. If the code comes first, the first load already stores 1 byte.\n- The account doesn't have to be the attacker's: a tuple built from an account's public key alone recovers to that account.\n- The client reads the length prefix first (`rust/kona/crates/proof/preimage/src/oracle.rs:26-35`), so from one constructed pre-state at that read, the deployed MIPS64 returns two post-states: length prefix 33 with the host's answer, 1 after the reload. Cannon's Go VM gives the same pre-state hash and the same two post-states.\n- op-challenger doesn't repair it: `preimagePartOk(key, 0)` is true, so `FaultResponder.PerformAction` sends only the step; the upload it would send carries only the input and leaves 1 byte stored.\n\nNone of this can be exploited on today's L1: it needs a future L1 fork that ships EIP-8151 and, in practice, EIP-8298 (without it, an account with code and a known public key needs an address collision, about 2^80 work).\n\n## What the PoC shows\n\nAnvil fork of Ethereum mainnet at block 26,528,432 (Osaka rules), against OP Mainnet's deployed contracts: PreimageOracle `0x1E1d73536A081Ef2F355d29794547a9770Aeb1E0` (1.1.5), MIPS64 `0xaCc005DCd857B401e4732E6F7837135A22825cfA` (1.10.1) and SuperFaultDisputeGame 0.8.0 (game type 9):\n\n- Both sides follow op-challenger's move rule (reimplemented in the test from `solver.go`; op-challenger itself doesn't run). The attacker creates a game for a forged super root; the bisection ends on the read; the signer adopts code and the attacker reloads; its step against the honest leaf succeeds and the game resolves `DEFENDER_WINS`. With no Guardian action, a withdrawal committed to that root moves OP Mainnet's whole ETHLockbox balance (188,529.587 ETH) about 7 days after the game is created.\n- The suite's 12 tests also pass with `CHAIN=ink` and `CHAIN=unichain`, and their lockboxes (22,862.507 and 18,437.357 ETH) are emptied. Soneium isn't affected: its respected game type is the permissioned type 5.\n- Controls (the signer keeps only its 7702 indicator; today's 0x01): the oracle keeps 33 bytes, the attacker's step reverts `ValidStep()` and the game ends `CHALLENGER_WINS`.\n- The main test beats op-challenger's rule, not every honest strategy: an honest side that also posts the final state of a run with the 1-byte answer as a second execution root wins against that test's timing. An attacker that paces the game, reloading only after the honest side's clock against the split-depth claim has run out, beat all 4 honest timings tried; in those runs the withdrawal finalized 13.0 days or more after the game was created.\n- op-dispute-mon is expected to flag the game (from its source and its own `DefenderWonGame_Disagree` unit test; not run against this game).\n- In separate tests, a Guardian blacklist or retirement before finalization blocks the payout; a pause only delays it until the pause expires (7,884,000 s, about 91 days).\n\nSimulated: the EIP-8151 rule runs in a mock contract (Foundry can't replace 0x01; on 18 inputs the mock matches EELS and go-ethereum), code adoption is `vm.etch`, the VM state at the read is constructed, and intermediate claims are placeholders.\n\n## Fix directions\n\nBoth untested; either has to be live before L1 activates EIP-8151.\n\n1. **Oracle side:** a new PreimageOracle whose `loadPrecompilePreimagePart` answers `_precompile == 0x01` with a stateless secp256k1 recovery instead of calling L1's 0x01. The key and the program don't change, so the absolute prestate stays. The oracle isn't a proxy and MIPS64's `ORACLE` is `immutable` (`MIPS64.sol:73`), so this needs a new oracle and a new MIPS64; on each chain only the VM argument passed to `DisputeGameFactory.setImplementation` changes. The recovery should match revm byte for byte, including on malformed input, and should revert on too little gas rather than store a failure.\n2. **kona-client side:** stop accelerating `ecrecover` in kona-client and recover inside the VM. This needs a new absolute prestate, set through the same `setImplementation` arguments on each chain.\n\nNot enough on their own: a client-side fallback on empty output (the traces still split at the length-prefix read, 33 vs 1), and first-write-wins oracle storage (the account can adopt code before the L2 transaction exists, so every load stores 1 byte).\n\n## Reproduce\n\nOne git patch against `754543da0ed4c4d64707ec6f9f1671ca59653bfe` (paths and line numbers above are at that commit): https://gist.github.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e (about 1.6 MB, sha256 `72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb`). Needs Foundry v1.10.1 and an Ethereum mainnet archive RPC; the tests run on a local fork and send nothing to a real network.\n\n```\ngit init optimism && cd optimism\ngit remote add origin https://github.com/ethereum-optimism/optimism.git\ngit fetch --depth 1 origin 754543da0ed4c4d64707ec6f9f1671ca59653bfe && git checkout FETCH_HEAD\ncurl -L -o op8151-poc.patch 'https://gist.githubusercontent.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e/raw/9ba62ae07b4f515b012fa1d2d678e513377e29b0/op8151-poc.patch'\nshasum -a 256 op8151-poc.patch   # 72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb\ngit apply op8151-poc.patch && cd op8151-poc\nMAINNET_RPC=<archive RPC> ./run-poc.sh    # 12 tests, about a minute; CHAIN=ink or CHAIN=unichain for the other two\n```\n\n`OPTIMISM_DIR=<this checkout> MAINNET_RPC=<archive RPC> WORK=<scratch dir> offchain/run-offchain.sh` (also needs Rust 1.99.1, Go ≥ 1.26 and jq) checks kona-host's value, the Cannon Go VM step, op-challenger's `PerformAction` and the op-dispute-mon unit test.\n\n## References\n\n- bbjubjub on the EIP-8151 Ethereum Magicians thread: [#4](https://ethereum-magicians.org/t/27690/4) (15 Feb 2026) describes this mechanism against an earlier version of the EIP, used by a challenger against a correct proposal (\"the fault proof game executes the precompile on L1 and stores the result\"), and [#6](https://ethereum-magicians.org/t/27690/6) (19 Feb 2026) names the risk to L2 bridges.\n- [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151)'s Security Considerations warn about L2 fault proofs; the [first merged text](https://github.com/ethereum/EIPs/blob/d84e3da074/EIPS/eip-8151.md?plain=1#L137) (line 137) names both kinds of fix: \"removing such acceleration, or migrating to a pure recovery primitive\".\n- #19381 (precompile oracle gas for Glamsterdam).\n\nNew here: the overwrite (loading the key early doesn't protect it), the end-to-end run on deployed bytecode for three chains, and the two changes above that don't fix it.\n",
-      "createdAt": "2026-12-01T11:19:49Z",
-      "closedAt": null,
-      "state": "OPEN",
-      "commentCount": 0
+      "body": "Interop currently uses the legacy hardcoded upgrade transaction pattern (`InteropNetworkUpgradeTransactions()`). It should be migrated to use the NUT bundle approach introduced in the Karst fork, so that its upgrade gas is also accounted for in the block gas limit via `upgradeGas`.\n\nContext: https://github.com/ethereum-optimism/optimism/pull/19220",
+      "createdAt": "2026-02-18T16:55:22Z",
+      "closedAt": "2026-12-01T18:00:40Z",
+      "state": "CLOSED",
+      "commentCount": 1
     },
     {
       "id": "I_kwDODjvEJM8AAAABkBWESQ",
@@ -41,10 +41,46 @@
       "createdAt": "2026-12-01T04:13:15Z",
       "closedAt": null,
       "state": "OPEN",
+      "commentCount": 1
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABcbx47A",
+      "title": "kona-node: document or resolve the interop local-safe and cross-safe delegated parity gap",
+      "author": "einar-oplabs",
+      "number": 23911,
+      "repository": "ethereum-optimism/optimism",
+      "body": "Part of ethereum-optimism/protocol-team#545.\n\nUnder interop, op-node imports local-safe and cross-safe separately (#19330). Kona's delegated derivation copies the delegated safe head into both labels. The tracker requires this parity gap to be resolved or explicitly documented before #545 closes. It does not affect the non-interop test network.\n\nScope:\n- Document the current behavior and its consequences for interop deployments in the kona-node delegated derivation docs.\n- Decide whether Kona should import the two labels separately when the delegate exposes them; if so, implement it with a regression test, otherwise record the decision and the conditions under which it must be revisited.\n",
+      "createdAt": "2026-11-04T12:55:58Z",
+      "closedAt": "2026-12-01T17:37:16Z",
+      "state": "CLOSED",
+      "commentCount": 0
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABhxO4_w",
+      "title": "Bump Foundry to 1.10.0",
+      "author": "sebastianst",
+      "number": 24358,
+      "repository": "ethereum-optimism/optimism",
+      "body": "We pin Foundry 1.8.7 ([`mise.toml`](https://github.com/ethereum-optimism/optimism/blob/2ad37990e12cc9d023008aeab2c036427157efdd/mise.toml#L63-L65), [op-deployer's `version.json`](https://github.com/ethereum-optimism/optimism/blob/2ad37990e12cc9d023008aeab2c036427157efdd/op-deployer/pkg/deployer/forge/version.json)). Since then, 1.9.0 (2026-11-02) and 1.10.0 (2026-11-19) shipped. This issue collects what a bump to 1.10.0 gets us and what it may break, so we can decide who does it.\n\n## What we'd get\n\n- **Faster tests.** 1.10.0 replaces revm with [evm2](https://github.com/alloy-rs/evm2) in Forge, Anvil and Cast. Foundry reports `forge test` 2.1–4.5× faster than 1.9.0 on large projects. 1.9.0 also reuses an existing fork in `createSelectFork`/`rollFork` instead of reloading its cache, which our fork and upgrade tests use.\n- **A way to remove the `bpo2` pin on anvil forks** ([#23640](https://github.com/ethereum-optimism/optimism/issues/23640), [`canned.go`](https://github.com/ethereum-optimism/optimism/blob/2ad37990e12cc9d023008aeab2c036427157efdd/op-service/testutils/devnet/canned.go#L21-L23)). Under Amsterdam, op-deployer's broadcasts ran out of gas on anvil's own estimates. 1.10.0 includes foundry-rs/foundry#18128: calls and estimates now treat empty accounts as absent, as mining does, so they include EIP-8037 account-creation state gas. That is the likely cause; the bump should drop the pin and run the tests #23640 lists.\n- **Upstream fixes for issues we reported:**\n  - foundry-rs/foundry#18024 (1.9.0): deleting a cached test file recompiled scripts that don't import it. #23830 moved test inits to `test/setup` to avoid this; that layout can stay.\n  - foundry-rs/foundry#18130 (1.10.0): anvil's beacon blobs endpoint treated a slot as a block number.\n  - foundry-rs/foundry#17829 and foundry-rs/foundry#17836 were already fixed in 1.8.7.\n- Still open upstream: foundry-rs/foundry#18186, a stable machine interface for `forge script`. op-deployer still parses forge's human output (see below).\n\n## What I checked\n\nOn develop at 2ad37990e1, with forge 1.10.0 in `packages/contracts-bedrock`:\n\n- `forge remappings` output is identical to 1.8.7.\n- `just build-source` and `just snapshots-no-build` leave `snapshots/` unchanged: same ABIs, storage layouts and `semver-lock.json` hashes. So the 1.9 and 1.10 remapping changes don't change our production bytecode.\n- `forge build --deny warnings` (all sources, tests and scripts) passes. The new ERC-7201 lints don't fire, since `lint_on_build = false`.\n- `just test` passes, in both the Amsterdam and the default-EVM pass. Fork and upgrade tests were skipped (no `FORK_TEST`), and I didn't compare test times with 1.8.7.\n\n**op-deployer breaks on 1.9.0 and later**, so the bump needs an op-deployer change or an upstream fix (foundry-rs/foundry#18677). I couldn't time op-deployer on 1.10.0.\n\nop-deployer runs `forge script` on its bundle with its own sanitized config: `--root <bundle> --config-path <sandbox config>` ([`client.go`](https://github.com/ethereum-optimism/optimism/blob/2ad37990e12cc9d023008aeab2c036427157efdd/op-deployer/pkg/deployer/forge/client.go#L195)). Since foundry-rs/foundry#17469 (1.9.0), `--root` and `--config-path` conflict, and the config file's directory becomes the root. The alternatives forge still allows detect different remappings than a build inside the project, so forge recompiles and op-deployer refuses to run:\n\n- `--root` with `FOUNDRY_CONFIG`: forge also applies our config when it reads each library's own `foundry.toml`, so a library's `src` and remappings are lost.\n- `FOUNDRY_ROOT` with `--config-path`: a library's own remappings resolve against the project root. lib-keccak's `@solady-test/` becomes `lib/solady/test/` instead of `lib/lib-keccak/lib/solady/test/`, and that alone recompiles.\n\nBoth env vars misbehave on 1.8.7 too; foundry-rs/foundry#18677 has a minimal repro and asks for either fix. Bundling itself is fine: a fresh bundle reuses its cache when forge runs in it.\n\nWorkaround if upstream doesn't move: write the sanitized config as the bundle's own `foundry.toml` and pass only `--root`. That reuses the cache on 1.10.0, but:\n- the per-run read-write `fs_permissions` can't live in a config that runs share, and forge ignores `FOUNDRY_FS_PERMISSIONS`;\n- the fallback that runs forge on an unbundled project in place would write into the user's project;\n- `--config-path` only accepts a file named `foundry.toml`, so a per-run config next to the bundle's isn't possible.\n\nOn 1.8.7, `TestApplyGenesisStrategy` takes about 9–13 s and `TestEndToEndApply` about 62 s on my machine (warm caches). Both fail on 1.10.0 at the first `forge script`. They are a baseline for the bump. evm2 should mainly speed up the script simulations and the L2 genesis; `--slow` broadcasts wait on blocks.\n\n## What else could change\n\nContracts tests (`packages/contracts-bedrock`). The local suite passes, so these mainly concern the fork and upgrade tests and new tests:\n\n- **Gas.** Regenerate gas expectations. Under evm2, fork warmth and fork transient storage no longer leak from `setUp`, and `vm.setArbitraryStorage` leaves slots cold. A halting call under `vm.expectRevert` consumes all forwarded gas, except a direct non-static call with `isolate = true` (which [we set](https://github.com/ethereum-optimism/optimism/blob/2ad37990e12cc9d023008aeab2c036427157efdd/packages/contracts-bedrock/foundry.toml#L88)). In 1.9.0, `vm.deployCode` (which dynamic test linking turns `new` into) charges its creation gas to the caller.\n- **Invariants.** Snapshot fuzzing is on by default: a run can start from a state an earlier run reached, not from `setUp`. Handlers that assume a fresh state per run can fail (`test/invariants/`).\n- **`vm.getRecordedLogs`** no longer returns logs from reverted or halted calls, including ones expected with `expectRevert` (1.9.0). Many of our tests use it.\n- **Test discovery.** Only suites under `src`, `test` and `script` run. All our suites are under `test/`.\n- **Remappings.** In 1.10.0, a dependency's remapping that conflicts with another dependency or a root path applies only inside that dependency. `lib/openzeppelin-contracts-v5/remappings.txt` maps `@openzeppelin/contracts/` to itself, while our root maps it to OZ v4. The unchanged snapshots suggest nothing resolves differently, but the scripts and tests should be checked for the new warning.\n\nop-deployer and the Go tests that drive Foundry:\n\n- **op-deployer's compile cache.** op-deployer runs forge with the cache that `build-no-tests` warms and fails if forge recompiles. The 1.9/1.10 compile-cache fixes and the remapping scoping can change when forge recompiles; check that the warmed cache still satisfies op-deployer (its bundle tests and `build-embedded-contracts.sh`). Older versions discard fork caches written by 1.10, so downgrading after the bump costs a cache rebuild.\n- **Output parsing.** op-deployer matches forge's stdout and stderr ([`client.go`](https://github.com/ethereum-optimism/optimism/blob/2ad37990e12cc9d023008aeab2c036427157efdd/op-deployer/pkg/deployer/forge/client.go#L229-L237), e.g. `Compiler run successful`, revert reasons). 1.9.0 and 1.10.0 add warnings (e.g. a dry run with the default sender) and a list of deployed contracts to `forge script` output.\n- **Scripts.** In 1.9.0, a `DELEGATECALL` or `CALLCODE` at the broadcast depth is an error instead of being recorded as a `CALL`. When `--sender` and a single `--private-key` are both given, the script now runs as `--sender`. `--resume` and rebroadcast rules got stricter; op-deployer uses a fresh broadcast directory per run, so that one shouldn't matter.\n- **Anvil.**\n  - 1.9.0 mines each transaction as it arrives, so concurrent transactions can land in separate blocks; `--transaction-coalescing-window 5` restores 1.8. Block timestamps strictly increase, and priced calls below the base fee return `-32003`.\n  - 1.10.0 removes empty touched accounts (EIP-161), so state roots differ from 1.9, and rejects EIP-4844 transactions on OP Stack networks.\n  - Affected users: op-deployer's L1 fork ([`anvil.go`](https://github.com/ethereum-optimism/optimism/blob/2ad37990e12cc9d023008aeab2c036427157efdd/op-deployer/pkg/deployer/forge/anvil.go#L45-L53)) and `op-service/testutils/devnet`.\n- **Debugger.** 1.9.0 replaced the built-in debugger with SolDB, and `--debug-layout` is gone. Nothing in CI uses it.\n\n## What the bump touches\n\n#23642 (1.8.3 → 1.8.7) is the template: `mise.toml`, op-deployer's `version.json` (version and checksums), the runbook tool versions in `docs/public-docs/snippets/runbook-tool-versions.mdx` (and the `ko` copy), and anything the probe above flags.\n\n🤖 *Co-created with Claude Opus 5.5*\n\n\n",
+      "createdAt": "2026-11-23T14:11:25Z",
+      "closedAt": "2026-12-01T23:05:39Z",
+      "state": "CLOSED",
       "commentCount": 0
     }
   ],
   "topPRs": [
+    {
+      "id": "PR_kwDODjvEJM8AAAABN5-_ig",
+      "title": "kona-engine,kona-node-service: import delegated local-safe and cross-safe heads separately",
+      "author": "einar-oplabs",
+      "number": 24005,
+      "body": "Under interop op-node imports a delegate's local-safe and cross-safe heads separately; kona-node copies the delegated safe head into both, so its forkchoice safe hash can run ahead of cross-chain verification.\n\nKona-node now follows local-safe for the EL lookup, EL sync and reorgs, and moves the safe label to cross-safe only when it advances. Chain identity, not the code path, decides between extending and reorging: local-safe is compared with the EL block at its height (or the unsafe hash at the unsafe height), and a cross-safe head that differs from local-safe is checked against the EL's header. A diverged head reorgs, moving safe back to cross-safe; when the EL lacks the block only the advance rule applies. A cross-safe head behind finality leaves just the safe label in place. Before interop both heads are one block, so non-interop chains see no change and no extra lookups. The kona-node configuration docs and `--l2-follow-source` help describe the labels and the interop caveat.\n\nBREAKING CHANGE: `ConsolidateInput::BlockInfo` is replaced by `Delegated(Box<DelegatedSafeHeads>)`, built with `DelegatedSafeHeads::try_new`; the `From<L2BlockInfo>` conversions are removed.\n\nCloses https://github.com/ethereum-optimism/optimism/issues/23911. Stacked on #24004.\n\n## Breakdown\n\n|                | Added | Removed |  Net |\n|----------------|------:|--------:|-----:|\n| Implementation |   454 |     192 |  262 |\n| Tests          |   529 |     156 |  373 |\n| Docs           |    16 |       1 |   15 |\n\n## AI Reviews\n\n- [x] Claude: Opus 5.5 (xhigh)\n- [x] Claude: Fable 5.1 (xhigh)\n- [ ] Codex: GPT-6.1-Sol (xhigh)\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-09T17:28:09Z",
+      "mergedAt": "2026-12-01T17:37:13Z",
+      "additions": 2190,
+      "deletions": 1180
+    },
     {
       "id": "PR_kwDODjvEJM8AAAABTDHbRA",
       "title": "kona-engine!: Specify followed consolidation and match op-node's safe-label rules",
@@ -58,61 +94,160 @@
       "deletions": 1912
     },
     {
-      "id": "PR_kwDODjvEJM8AAAABTF2I3g",
-      "title": "docs/public-docs: add Actions borrow reference, document borrow and swap",
-      "author": "its-everdred",
-      "number": 24494,
-      "body": "**Problem:** Actions SDK borrow and swap shipped but are mostly undocumented, and some existing snippets no longer match the SDK.\n\n**Solution:** Generate a borrow reference page, document borrow and swap in the Actions guides, and fix snippets that did not match SDK 0.8.1.\n\n- Add `WalletBorrowNamespace` to the generator and a Borrow Documentation page plus nav entry\n- Quickstart: replace \"coming soon\" borrow and swap with working snippets\n- Configuring guide: add borrow and swap provider steps, wire into `createActions`\n- Fix lend snippets: `marketId` param, root `@eth-optimism/actions-sdk` import (no `/assets` subpath), `rpcUrls` as an array\n- Support matrix: mention borrow",
+      "id": "PR_kwDODjvEJM8AAAABP-2aZg",
+      "title": "ci: release only from commits with green required CI",
+      "author": "mds1",
+      "number": 24238,
+      "body": "**What**\n- Pushes to `backports/*` now run `op-reth-compact-codec` and `nut-provenance-verify` against the branch as it was before the push (`pipeline.git.base_revision`), not against `develop`. The base revision counts only when it is an ancestor of the pushed commit. Force pushes, API triggers and new branches use the merge-base with `develop` instead, and say so in the log.\n- Release paths now check that the commit they build has green required CI before building anything: images on `*/v*` tags that build an image (`build-images.apko.yaml`), op-deployer binaries (`release-op-deployer.yaml`), kona prestates (`kona-client/v*`) and SP1 prestates (`kona-sp1-program/v*`).\n- The required gates come from the commit's own CircleCI config: `ci-gate`, plus each of `required-rust-ci`, `required-rust-e2e` and `required-contracts-ci` that its `.circleci/` defines. Every one must be success. A gate not posted yet counts as pending. One shared script, `ops/scripts/check-release-ci-green.sh`, does the check.\n- Contract artifact publishing is removed in #24236, so this PR does not gate it. Until #24236 lands, `op-contracts/v*` tags keep publishing ungated, as today. Contract releases ship inside the op-deployer binary, which is gated.\n\n**Why**\n- 5 release commits had red `required-rust-ci` with green `ci-gate` (measured, all statuses read with pagination): e16bffa184 (op-reth/v2.6.1, kona-node/v1.7.3), 43c071cbff (op-node/v1.19.11, op-batcher/v1.17.4, op-supernode/v1.0.6), 595fedd (op-challenger/v1.10.1, op-proposer/v1.16.7, op-dispute-mon/v1.6.3), 739d611 (kona-client and kona-host v1.8.1) and 443aebf (op-conductor/v0.9.6). They were the 10-21 and 10-22 emergency security cherry-picks (#23546, #23567, #23566), pushed straight to node backport branches.\n- All 5 failed in `op-reth-compact-codec`, and that failure was false. Job 5742266 built develop's reth v2.6.0 vectors, then `backports/kona-node/v1.7`'s reth v2.5.2 panicked reading them. #23622 fixed this for PRs and `proposal/*` pushes only.\n- Nothing checked the tagged commit. Node backport branches have no required checks, so a red commit there can be tagged and shipped without anyone deciding to.\n\n**Override**\n- The override names the exact commit: `<full commit SHA>: <reason>`. A value without that commit's SHA is ignored with a warning, so a value left set cannot release a different commit. The check still reads CI once, prints what it found and the reason, then continues.\n- GitHub: dispatch with the input `allow_red_ci_reason` (`build-images.apko.yaml` on the tag with `--ref <tag>`, or `release-op-deployer.yaml` with `tag`).\n- CircleCI: set the project variable `ALLOW_RED_CI_REASON`, rerun the tag workflow from failed, then delete the variable.\n\n**Existing backport branches need this commit**\n- A tag push runs the workflows and CircleCI config at the tagged commit. So existing `backports/*` branches get neither the check nor the codec fix until this commit is cherry-picked into each one: `kona-client/v1.8`, `kona-host/v1.8`, `kona-node/v1.7`, `op-batcher/v1.17`, `op-challenger/v1.10`, `op-conductor/v0.9`, `op-deployer/v0.8`, `op-dispute-mon/v1.6`, `op-node/v1.19`, `op-proposer/v1.16`, `op-reth/v2.6`, `op-supernode/v1.0`.\n- An op-deployer dispatch runs from `develop`, so it checks old tags right away. A commit whose config predates `ci-gate` fails at once with a clear message and needs the override.\n- `develop` pushes still publish kona prestates (`kona-publish-prestates`) without this check. That commit is already on `develop` and nothing tags it.\n\n**Trust boundary**\n- The check reads commit status contexts by name, the same statuses the merge queue trusts. Any token with status write can post them. A later option is to verify each gate through the CircleCI API instead.\n\n**Risks and mitigations**\n- A release tagged right after a merge waits for CI. Develop commits reached their last green gate 16 to 33 min after their first status, median about 29 (measured, n=20). The check polls every 2 min and fails when the next poll would start after 45 min. The jobs have a 55 min limit, so the script's message shows, not a job timeout. A gate can post minutes after the others (measured, n=1 on 72fcf9479e), so a defined gate that has not posted is pending, never absent.\n- A red gate fails at once, so a flake on a hotfix commit blocks the release until CI is rerun or the override is used.\n- The CircleCI override is a project variable, so it reaches every tag pipeline while set. It applies only to the commit it names, and each run prints it.\n- GitHub API limits: 1 or 2 requests per poll (develop commits carry 111 to 134 statuses, measured n=3), at most about 47 over 45 min (modeled). The `GITHUB_TOKEN` limit of 1,000 an hour is shared per repository. A failed request counts as pending and is retried, and curl retries 429s and 5xx.\n- A dispatch of `build-images.apko.yaml` on a tag queues behind a push run of the same tag that is still polling (same concurrency group). Cancel the push run first.\n- Backport base: a force push compares against the merge-base with `develop`, which can cover more than the push. `proposal/*` pushes still compare against themselves, as #23622 chose. The fallback lives in the CircleCI command, not `get-target-branch.sh`, so setup change detection and `check-semver-diff.sh` are unchanged. Both consumers accept a commit SHA (`git checkout FETCH_HEAD`, and `git show <sha>:...` in `nut-provenance-verify-changed.sh`). `TARGET_BRANCH` goes to `BASH_ENV` with `printf %q`.\n- The image check is its own job, not a step in `plan`, because `ubuntu-slim` jobs stop at 15 min. It always runs and succeeds when there is nothing to check, because a skipped job would make `melange` skip too (actions/runner#491). On a tag it uses `plan`'s rule (match `release.tag_regex` and name an image in `.github/images.apko.json`), so `kona-client/v*` is checked and `op-contracts/v*`, `kona-sp1-program/v*` and `op-reth/bench*` are not.\n- `melange` now checks out the commit the check read, not the tag name again. Output is unchanged: image tags come from `publish_tag`, and tags are immutable by org ruleset.\n- op-deployer: the tag format check runs first, before the tag goes into a checkout or API path. `build` fails if it checks out a different commit than the one checked.\n- Permissions: the new GitHub jobs get `contents: read` and `statuses: read` only. Neither runs code from a pull request.\n\n**How it was verified**\n- The script against real data, read-only: all 5 red commits fail and the 3 most recent green release commits pass (72fcf9479e op-reth/v2.9.0, 5080a8cdee op-challenger/v1.12.0, 969931cdf1 op-reth/v2.8.2). Tag names resolve to the peeled commit. An override naming 443aebf continues, one naming another commit fails.\n- `ops/scripts/check-release-ci-green.test.sh`: 62 checks, no network, bash 3.2 and 5, run in `shell-check`. It covers red, pending, missing and failed-on-page-2 gates, the time limit, the gates each commit's config defines, the override, bad refs, the repo default, every job limit against the script's wait, and the `get-target-branch` command on backport, force, proposal and develop pushes.\n- One CircleCI bench pipeline (140140): `release-ci-green` fails on e16bffa184 and passes on 72fcf9479e. A simulated push of e16bffa184 to `backports/kona-node/v1.7` gets its parent as the base, and `op-reth-compact-codec` passes there (12 min) where job 5742266 went red.\n- Two independent code reviews, every finding fixed or answered. Merged CircleCI config and `.circleci/config.yml` pass `circleci config validate --next`. `test-decision-tree.sh` 24 of 24, shellcheck and shfmt clean, changed YAML parses.\n- Not yet proven in CI: a real tag pipeline, the real `pipeline.git.base_revision` on a backport push, and the GitHub jobs on a real tag push and dispatch.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-01T00:10:23Z",
+      "createdAt": "2026-11-18T00:26:32Z",
       "mergedAt": null,
-      "additions": 283,
-      "deletions": 31
+      "additions": 828,
+      "deletions": 14
     },
     {
-      "id": "PR_kwDODjvEJM8AAAABTMygBg",
-      "title": "op-deployer: keep the tests that a contracts build compiled in its bundle",
-      "author": "sebastianst",
-      "number": 24498,
-      "body": "op-deployer refuses to run on a contracts bundle packed from a build that compiled the tests, with \"forge compiled the project\". This hits a `file://` locator that points at a `forge build` or `just build` of contracts-bedrock, and every bundle the removed `publish-contract-artifacts` job uploaded under forge 1.8.7, such as `artifacts-v1-latest`.\n\nThe bundler always left out `*.t.sol` files, but such a build's compile cache lists the tests as sources. Forge ≥1.8.4 recompiles when a cached source is missing: dynamic test linking marks a test that inherits from a source as a mock. The published `artifacts-v1-074c4c42…` lists 175 tests that it doesn't contain. With them restored from git, its DeploySuperchain run passes without compiling.\n\nThe bundle now keeps the tests that the compile cache lists and still leaves out the others, including those of the libraries. An `--exclude` that matches a part of the build fails the pack instead of writing a bundle that compiles, so the callers' `--exclude=\"*.t.sol\"` goes. Builds with `--skip test`, which CI, the images and `embedded` use, give the same bundle as before. The bundle format version changes, so shared bundles packed by the old code get repacked.\n\nBundles already in GCS stay broken: they lack the files, and nothing publishes bundles any more since #24236. #24497 (Foundry 1.10.1) makes them unusable anyway, since forge ≥1.9 discards caches written by 1.8.7.\n\n🤖 *Co-created with Claude Opus 5.5*\n",
+      "id": "PR_kwDODjvEJM8AAAABTU0Ldg",
+      "title": "op-reth: dedup and cap interop access lists, check the filter last",
+      "author": "geoknee",
+      "number": 24505,
+      "body": "op-reth awaits the interop filter inside a txpool validation worker, and the pool has two of them by default, shared by every transaction in arrival order. A transaction the filter rejects, or one whose check times out, pays nothing. So a stream of interop transactions with long or repeated access lists, or from senders who cannot pay at all, could hold both workers and stall admission of all transactions, not only interop ones.\n\nop-reth now drops repeated accesses and rejects transactions that declare more than 64 accesses without contacting the filter, and it calls the filter only for transactions that pass the balance, nonce, DA and fee checks. Those local checks run again after the filter accepts a transaction: the pool records the outcome's nonce and balance as the sender's state, and a block landing during a filter call of up to 2s otherwise left the transaction queued behind a nonce gap that no longer existed, or pending although the sender could no longer pay. The limit matches op-interop-filter's default `--max-access-entries` (#24506).\n\nEffects users can see:\n- A transaction with more than 64 executing messages is rejected with `TooManyAccessEntries`; the filter decision metric gains `rejected_too_many_entries`.\n- An underfunded cross-chain transaction sent before interop activates now fails with insufficient funds rather than an unsupported transaction type, so the relaying peer is no longer penalized.\n- `rejected_pre_interop` and `rejected_failsafe` now count only transactions that pass the state checks.\n\nDeduplication relies on op-reth splitting entries where Go's `ParseAccess` ends each access; a golden vector asserted in both suites (`TestAccessListGroupingGoldenVector`, `dedup_matches_go_parse_access_golden_vector`) pins that.\n\nFollow-up: #24526 (a block-building node with no filter configured admits cross-chain transactions unchecked after Lagoon).\n\nMoving the filter call off the shared validation workers entirely would need changes to reth's validation task; this PR limits what reaches it instead.\n\nReviews: `rust-code-reviewer` and `interop-reviewer` ran. Applied: release the state provider only when the filter will be called, an entry-count bound alongside the access cap, and tests for the filter-rejection and pre-interop paths. Not applied: `interop-reviewer` notes that `docs/ai/interop-review.md` maps no anchor for access-list parsing (`ParseAccess`, `access_list.rs`); that is a separate docs fix.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-01T10:06:22Z",
+      "createdAt": "2026-12-01T18:24:17Z",
       "mergedAt": null,
-      "additions": 99,
-      "deletions": 27
+      "additions": 548,
+      "deletions": 30
     },
     {
-      "id": "PR_kwDODjvEJM8AAAABTMj2qA",
-      "title": "mise,op-deployer: bump Foundry to 1.10.1",
-      "author": "sebastianst",
-      "number": 24497,
-      "body": "Bumps forge, cast and anvil to 1.10.1. It is the first release that op-deployer can run its sandboxed scripts on: 1.9.0 and later reject `--root` together with `--config-path` (foundry-rs/foundry#18677), and 1.10.1 includes the fix foundry-rs/foundry#18686, which keeps `FOUNDRY_CONFIG` away from the libraries' own configs.\n\n**Security exception requested.** The [Foundry upgrade policy](https://github.com/ethereum-optimism/optimism/blob/a4fb5b04b2/packages/contracts-bedrock/book/src/policies/foundry-upgrades.md) requires an approved design-docs proposal and a release that is at least 3 months old. 1.10.1 was released on 2026-11-26 and has no proposal. It fixes RUSTSEC advisories in `url`, `zstd` and SQLite and redacts private keys and RPC URLs from JSON traces. A review of every Foundry commit from 1.8.7 to 1.10.1 and of the dependencies and release found nothing malicious; its findings and the OP Stack checks are in [this comment](https://github.com/ethereum-optimism/optimism/pull/24497#issuecomment-7308097855).\n\nop-deployer now hands forge its sandbox config through `FOUNDRY_CONFIG` instead of `--config-path`. The project stays the root, so the config no longer sets `root` or absolute `libs`, and project paths containing `=` work again. A new test covers a library with its own `foundry.toml` and remappings; it fails on 1.8.7.\n\nForge 1.9+ discards compile caches written by 1.8.7 or older, so op-deployer can't run an `https://` bundle built before this bump; `embedded` and local builds are rebuilt with the pinned forge.\n\nSince 1.9 and 1.10 change gas accounting, the develop-only `ci`-profile contract tests ran on this branch through a temporary commit, reverted since.\n\n`forge.RunMemory` goes from 512 to 640 MiB: a forge script run peaks at about 530 MiB instead of 475 MiB, which `TestForgeRunMemory` flags.\n\nNot part of this PR:\n- op-deployer also recompiles on bundles published to GCS on develop with 1.8.7; #24498 fixes that.\n- Removing the anvil `bpo2` pin (#23640) follows separately.\n\nCloses #24358\n\n🤖 *Co-created with Claude Opus 5.5*\n",
+      "id": "PR_kwDODjvEJM8AAAABSXKgoA",
+      "title": "ci: publish release images from the v10 proposal branch with the factory workflow",
+      "author": "maurelian",
+      "number": 24474,
+      "body": "Tag pushes on this branch can't publish images. The `op-deployer/v0.10.0` tag's run failed in `apko (op-deployer) / publish` with `DENIED: Permission 'artifactregistry.repositories.uploadArtifacts'` ([run](https://github.com/ethereum-optimism/optimism/actions/runs/45709253762)): this branch still has the old `build-images.apko.yaml`, which develop replaced in #24285 with the factory `build-images.yaml` that publishes through the `release` environment. A tag runs the workflow from the tagged commit, so `op-deployer/v0.10.1` needs the new workflow on this branch.\n\nThis cherry-picks #24285, #24312, #24313, #24315 and #24354. The last commit drops the catalog entries that only fit develop: the `op-zk-proposer-cuda` image (no melange or apko config here), `anvil --version` in op-deployer's smoke test (this branch's image has no anvil) and op-deployer's genesis smoke script, which needs develop's `--deploy-mock-sp1-verifier`. The later `-slim` variants are not ported.\n\nThis PR's own build-images run builds every image, because it changes the catalog.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code) · session 57a89f91-9030-4e02-937f-95438a53f8be",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-01T09:51:36Z",
-      "mergedAt": null,
-      "additions": 43,
-      "deletions": 71
-    },
-    {
-      "id": "PR_kwDODjvEJM8AAAABSTReQA",
-      "title": "contracts-bedrock: require the standard ZK game durations in StandardValidator",
-      "author": "digorithm",
-      "number": 24468,
-      "body": "The standard values are 4 days (`maxChallengeDuration`) and 3 days (`maxProveDuration`). 3 days covers worst-case proving for the 2-chain interop set. The values may change in a later release; that is a change to the two constants and the test fixtures.\n\nNo check required sensible ZK game durations. The StandardValidator, the OPCM and op-deployer only bound them to `0 < d <= type(uint32).max`, so a chain with a 1 second challenge window, or a prove window longer than L1 blob retention, passed standard validation.\n\nThe StandardValidator now reports `ZKDG-90` or `ZKDG-100` unless the durations equal the standard values, as it already does for the fault dispute game's `maxClockDuration`. The two values sum to 7 days, below the 18 day blob retention window. This changes the validator only: the OPCM and op-deployer keep the uint32 bound and `ZKDisputeGame` is untouched, so a non-standard chain can still choose other durations.\n\nThe `DeployConfig` and op-devstack defaults stay at 7 days. The `DeployConfig` fields have no reader, and nothing runs the validator on a devstack ZK game.\n\nThe edited `OPContractsManagerV2_Upgrade_Test` tests run only as fork tests. I did not run them locally; CI is their first run.\n\nDismissed review findings:\n- The mismatch tests use one non-standard value each. A second value on the other side was suggested; one value matches the fault dispute game sibling test.\n- The public docs still carry a TODO for the standard duration and bond values. Out of scope here, because the bonds are not set.\n\nCloses https://github.com/ethereum-optimism/proofs-team/issues/50\n\n",
-      "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-11-27T07:51:35Z",
-      "mergedAt": "2026-12-01T07:21:48Z",
-      "additions": 32,
-      "deletions": 52
+      "createdAt": "2026-11-27T13:12:09Z",
+      "mergedAt": "2026-12-01T14:09:00Z",
+      "additions": 542,
+      "deletions": 671
     }
   ],
   "codeChanges": {
-    "additions": 1996,
-    "deletions": 1967,
-    "files": 24,
-    "commitCount": 23
+    "additions": 6910,
+    "deletions": 4540,
+    "files": 126,
+    "commitCount": 120
   },
   "completedItems": [
+    {
+      "title": "op-conductor: make leader transfer target selection pluggable",
+      "prNumber": 22812,
+      "type": "other",
+      "body": "Target selection is currently an `if/else` on `RoundRobinLeaderTransfer`, so adding a third behaviour means editing `transferLeader`. The flag itself is a sign that one fixed behaviour was never enough.\n\nThis PR introduces a `TransferStrate",
+      "files": [
+        "op-conductor/conductor/options.go",
+        "op-conductor/conductor/service.go",
+        "op-conductor/conductor/strategy.go",
+        "op-conductor/conductor/strategy_test.go",
+        "op-conductor/conductor/service_test.go"
+      ]
+    },
+    {
+      "title": "kona-engine,kona-node-service: import delegated local-safe and cross-safe heads separately",
+      "prNumber": 24005,
+      "type": "other",
+      "body": "Under interop op-node imports a delegate's local-safe and cross-safe heads separately; kona-node copies the delegated safe head into both, so its forkchoice safe hash can run ahead of cross-chain verification.\n\nKona-node now follows local-s",
+      "files": [
+        "docs/public-docs/node-operators/kona-node/configuration.mdx",
+        "docs/public-docs/node-operators/kona-node/design/engine.mdx",
+        "rust/kona/bin/node/src/flags/engine/providers.rs",
+        "rust/kona/crates/node/engine/src/lib.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/delegated_safe_heads.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/mod.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/task.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/mod.rs",
+        "rust/kona/crates/node/engine/src/test_utils/engine_state.rs",
+        "rust/kona/crates/node/engine/src/test_utils/misc.rs",
+        "rust/kona/crates/node/engine/src/test_utils/mod.rs",
+        "rust/kona/crates/node/service/src/actors/derivation/delegated/actor.rs",
+        "rust/kona/crates/node/service/src/actors/derivation/delegated/tests.rs",
+        "rust/kona/crates/node/service/src/actors/engine/queue_tests.rs",
+        "rust/kona/crates/node/service/src/actors/engine/tests.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/error.rs",
+        "rust/kona/crates/node/engine/src/request.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/derived.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/followed.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/source_safe_heads.rs",
+        "rust/kona/crates/node/engine/src/task_queue/tasks/consolidate/test_helpers.rs",
+        "rust/kona/bin/node/src/commands/node/command.rs",
+        "rust/kona/crates/node/service/src/service/node/rollup.rs"
+      ]
+    },
+    {
+      "title": "kona/tests/proofs: gate PostExec batches on each block's timestamp",
+      "prNumber": 24414,
+      "type": "tests",
+      "body": "Derivation drops a batch that carries a PostExec (0x7D) transaction in a block before Lagoon. Only op-node and kona unit tests covered that, and no fault-proof test derived a 0x7D at all.\n\nThe new test batches one span across Lagoon:\n- With",
+      "files": [
+        "rust/kona/tests/proofs/post_exec_batch_test.go"
+      ]
+    },
+    {
+      "title": "kona/tests/proofs: drop user txs in the Karst and Lagoon activation blocks",
+      "prNumber": 24413,
+      "type": "tests",
+      "body": "Derivation drops a batch that carries user transactions in the Karst or Lagoon activation block, but `TestActivationBlockTxOmission` only covered Jovian. It now runs for every fork from Jovian on.\n\nThe test proved only up to the block befor",
+      "files": [
+        "rust/kona/tests/proofs/activation_block_test.go"
+      ]
+    },
+    {
+      "title": "kona/tests/proofs: run the fork matrix at Lagoon",
+      "prNumber": 24412,
+      "type": "tests",
+      "body": "No fork-matrix test in `rust/kona/tests/proofs` ran with Lagoon active, so derivation under interop (a dependency set, interop activation, the super program's interop path) was untested here. This adds Lagoon to the fork matrix, so tests on",
+      "files": [
+        "rust/kona/tests/proofs/channel_timeout_test.go",
+        "rust/kona/tests/proofs/deposit_in_batch_test.go",
+        "rust/kona/tests/proofs/garbage_channel_test.go",
+        "rust/kona/tests/proofs/helpers/matrix.go",
+        "rust/kona/tests/proofs/holocene_batches_test.go",
+        "rust/kona/tests/proofs/holocene_frame_test.go",
+        "rust/kona/tests/proofs/holocene_invalid_batch_test.go",
+        "rust/kona/tests/proofs/l1_blob_parameter_forks_test.go",
+        "rust/kona/tests/proofs/l1_lookback_test.go",
+        "rust/kona/tests/proofs/l1_prague_fork_test.go",
+        "rust/kona/tests/proofs/sequence_window_expiry_test.go",
+        "rust/kona/tests/proofs/span_batch_overlap_test.go",
+        "rust/kona/tests/proofs/l1_amsterdam_fork_test.go"
+      ]
+    },
+    {
+      "title": "ci: publish release images from the v10 proposal branch with the factory workflow",
+      "prNumber": 24474,
+      "type": "other",
+      "body": "Tag pushes on this branch can't publish images. The `op-deployer/v0.10.0` tag's run failed in `apko (op-deployer) / publish` with `DENIED: Permission 'artifactregistry.repositories.uploadArtifacts'` ([run](https://github.com/ethereum-optimi",
+      "files": [
+        ".github/images.apko.json",
+        ".github/images.json",
+        ".github/workflows/build-images.apko.yaml",
+        ".github/workflows/build-images.yaml",
+        "rust/lokahi/README.md"
+      ]
+    },
+    {
+      "title": "contracts-bedrock: reject stale TimelockGuard nonces",
+      "prNumber": 24471,
+      "type": "other",
+      "body": "Stale nonces can leave unexecutable entries in the TimelockGuard pending queue. The guard now rejects them at scheduling time while continuing to accept current and future nonces.\n\nCloses https://github.com/ethereum-optimism/optimism/issues",
+      "files": [
+        "packages/contracts-bedrock/interfaces/safe/ISaferSafes.sol",
+        "packages/contracts-bedrock/interfaces/safe/ITimelockGuard.sol",
+        "packages/contracts-bedrock/snapshots/abi/SaferSafes.json",
+        "packages/contracts-bedrock/snapshots/semver-lock.json",
+        "packages/contracts-bedrock/src/safe/SaferSafes.sol",
+        "packages/contracts-bedrock/src/safe/TimelockGuard.sol",
+        "packages/contracts-bedrock/test/safe/TimelockGuard.t.sol"
+      ]
+    },
     {
       "title": "contracts-bedrock: require the standard ZK game durations in StandardValidator",
       "prNumber": 24468,
@@ -124,6 +259,95 @@
         "packages/contracts-bedrock/src/L1/opcm/StandardValidatorUtils.sol",
         "packages/contracts-bedrock/test/L1/OPContractsManagerStandardValidator.t.sol",
         "packages/contracts-bedrock/test/L1/opcm/OPContractsManagerV2.t.sol"
+      ]
+    },
+    {
+      "title": "tests: remove ActSetTxToAddr calls that were never run",
+      "prNumber": 24499,
+      "type": "tests",
+      "body": "`ActSetTxToAddr` returns an `Action`, but ten call sites in `rust/kona/tests/proofs` and one in `op-e2e/actions/upgrades` built it and never ran it. The recipient stayed `nil`, so those transactions have always been empty contract creations",
+      "files": [
+        "op-e2e/actions/upgrades/holocene_fork_test.go",
+        "rust/kona/tests/proofs/bad_tx_in_batch_test.go",
+        "rust/kona/tests/proofs/deposit_in_batch_test.go",
+        "rust/kona/tests/proofs/holocene_activation_test.go",
+        "rust/kona/tests/proofs/holocene_batches_test.go",
+        "rust/kona/tests/proofs/holocene_frame_test.go",
+        "rust/kona/tests/proofs/l1_lookback_test.go",
+        "rust/kona/tests/proofs/sequence_window_expiry_test.go",
+        "rust/kona/tests/proofs/span_batch_overlap_test.go"
+      ]
+    },
+    {
+      "title": "mise,op-deployer: bump Foundry to 1.10.1",
+      "prNumber": 24497,
+      "type": "other",
+      "body": "Bumps forge, cast and anvil to 1.10.1. It is the first release that op-deployer can run its sandboxed scripts on: 1.9.0 and later reject `--root` together with `--config-path` (foundry-rs/foundry#18677), and 1.10.1 includes the fix foundry-",
+      "files": [
+        "docs/public-docs/ko/snippets/runbook-tool-versions.mdx",
+        "docs/public-docs/snippets/runbook-tool-versions.mdx",
+        "mise.toml",
+        "op-deployer/pkg/deployer/forge/client.go",
+        "op-deployer/pkg/deployer/forge/client_test.go",
+        "op-deployer/pkg/deployer/forge/slots.go",
+        "op-deployer/pkg/deployer/forge/version.json",
+        "docs/public-docs/chain-operators/tools/op-deployer/reference/architecture/engine.mdx",
+        "op-deployer/pkg/deployer/forge/profile_test.go"
+      ]
+    },
+    {
+      "title": "docs: add the standard ZK game durations",
+      "prNumber": 24496,
+      "type": "docs",
+      "body": "Adds the standard `maxChallengeDuration` (4 days) and `maxProveDuration` (3 days) to the ZK migration tutorial and the ZK proofs reference, as requested in the review of #24468. The TODOs stay for the bond values, which are not set yet.\n\nTh",
+      "files": [
+        "docs/public-docs/chain-operators/tutorials/migrate-to-zk-proofs.mdx",
+        "docs/public-docs/op-stack/zk-proofs/reference.mdx"
+      ]
+    },
+    {
+      "title": "docs/public-docs: add Actions borrow reference, document borrow and swap",
+      "prNumber": 24494,
+      "type": "docs",
+      "body": "**Problem:** Actions SDK borrow and swap shipped but are mostly undocumented, and some existing snippets no longer match the SDK.\n\n**Solution:** Generate a borrow reference page, document borrow and swap in the Actions guides, and fix snipp",
+      "files": [
+        "docs/public-docs/app-developers/guides/configuring-actions.mdx",
+        "docs/public-docs/app-developers/quickstarts/actions.mdx",
+        "docs/public-docs/app-developers/reference/actions/borrow-documentation.mdx",
+        "docs/public-docs/app-developers/tools-sdks/support-matrix.mdx",
+        "docs/public-docs/docs.json",
+        "docs/public-docs/scripts/generate-actions-components.ts",
+        "docs/public-docs/snippets/actions/wallet-borrow-namespace.mdx"
+      ]
+    },
+    {
+      "title": "kona: retry mise install in the reproducible prestate image",
+      "prNumber": 24493,
+      "type": "other",
+      "body": "Closes https://github.com/ethereum-optimism/optimism/issues/24427\r\n\r\n`kona-lint-cannon`, `cannon-prestate` and `kona-host-client-offline-cannon` fail at random on unrelated branches when a GitHub release download inside the prestate image's",
+      "files": [
+        "rust/kona/docker/fpvm-prestates/cannon-repro.dockerfile"
+      ]
+    },
+    {
+      "title": "ci: test develop's post-merge set in the merge queue instead",
+      "prNumber": 24492,
+      "type": "tests",
+      "body": "After every merge, develop re-ran `main`, `contracts-feature-tests`, fault proofs and kontrol on the commit the merge queue had just tested. That's most of develop's CI spend. This moves the jobs that only ran on develop into the merge queu",
+      "files": [
+        ".circleci/continue/helpers.yml",
+        ".circleci/continue/main.yml",
+        ".circleci/continue/rust-ci.yml",
+        ".circleci/continue/rust-e2e.yml",
+        ".circleci/routing.yml",
+        ".circleci/scripts/compute-workflow-conditions.sh",
+        ".circleci/scripts/test-decision-tree.sh",
+        "docs/ai/ci-config-review.md",
+        "docs/ai/ci-ops.md",
+        "justfile",
+        "ops/check-changed/main.py",
+        "ops/scripts/shard-tests.sh",
+        "packages/contracts-bedrock/test/kontrol/README.md"
       ]
     },
     {
@@ -160,6 +384,87 @@
       "files": [
         "op-acceptance-tests/tests/sync/follow_l2/sync_test.go"
       ]
+    },
+    {
+      "title": "op-zk-proposer: report the release build's version",
+      "prNumber": 24512,
+      "type": "other",
+      "body": "op-zk-proposer reported its crate version (`0.1.0`) for `--version` and in its startup identity log, so the image smoke test for `op-zk-proposer/v1.0.0-rc.1` failed: `verify_version` in `.github/images.json` expects the tag's version. It no",
+      "files": [
+        "rust/Cargo.lock",
+        "rust/kona/sp1/crates/proposer/Cargo.toml",
+        "rust/kona/sp1/crates/proposer/src/bin/op-zk-proposer.rs",
+        "rust/kona/sp1/crates/proposer/src/lib.rs",
+        "rust/kona/sp1/crates/proposer/src/proposer.rs",
+        "rust/kona/sp1/crates/proposer/src/version.rs"
+      ]
+    },
+    {
+      "title": "kona-sp1: remove experimental warning from README",
+      "prNumber": 24511,
+      "type": "other",
+      "body": "Remove the \"experimental\" warning.",
+      "files": [
+        "rust/kona/sp1/README.md"
+      ]
+    },
+    {
+      "title": "ops: retry per-tag prestate builds in build-prestates.sh",
+      "prNumber": 24504,
+      "type": "other",
+      "body": "<!-- claude-slack-attribution -->\n_Requested via [Slack thread](https://oplabs-pbc.slack.com/archives/C03N11M0BBN/p1796099511690749)_\n\n**Before:** the nightly `preimage-reproducibility` job rebuilds every historical `kona-client/v*` tag in ",
+      "files": [
+        "ops/prestate-reproducibility/build-prestates.sh"
+      ]
+    },
+    {
+      "title": "Fix translation drift",
+      "prNumber": 24503,
+      "type": "bugfix",
+      "body": "## Summary\nSync Korean (`ko`) docs with English changes from 2026-11-26 to 2026-12-01.\n\n## Changes\n- Add `ko` Actions borrow reference page, `wallet-borrow-namespace` snippet, and nav entry\n- Update `ko` configuring-actions, Actions quickst",
+      "files": [
+        "docs/public-docs/docs.json",
+        "docs/public-docs/ko/app-developers/guides/configuring-actions.mdx",
+        "docs/public-docs/ko/app-developers/quickstarts/actions.mdx",
+        "docs/public-docs/ko/app-developers/reference/actions/borrow-documentation.mdx",
+        "docs/public-docs/ko/app-developers/tools-sdks/support-matrix.mdx",
+        "docs/public-docs/ko/chain-operators/tutorials/migrate-to-zk-proofs.mdx",
+        "docs/public-docs/ko/node-operators/kona-node/design/engine.mdx",
+        "docs/public-docs/ko/op-stack/zk-proofs/reference.mdx",
+        "docs/public-docs/ko/snippets/actions/wallet-borrow-namespace.mdx"
+      ]
+    },
+    {
+      "title": "ci: add policy-bot approval policy",
+      "prNumber": 24502,
+      "type": "other",
+      "body": "## Summary\n\n- Add a [policy-bot](https://github.com/palantir/policy-bot) approval policy (`.policy.yml`): a pull request opened by a member of the engineering team needs one approval from another member, and any other pull request needs two",
+      "files": [
+        ".github/CODEOWNERS",
+        ".github/policy-bot-values.yml",
+        ".github/workflows/policy-bot-policy.yaml",
+        ".policy.yml"
+      ]
+    },
+    {
+      "title": "docs/public-docs: align docs site styling with the Optimism brand",
+      "prNumber": 24501,
+      "type": "docs",
+      "body": "The docs site uses Mintlify's defaults, which derive a pink-tinted grey scale from the brand red and mix in Tailwind's blue-greys, so docs.optimism.io doesn't match optimism.io. This brings it onto the Optimism brand.\n\n**What changes**\n\n- *",
+      "files": [
+        "docs/public-docs/app-developers/guides/interoperability/get-started.mdx",
+        "docs/public-docs/docs.json",
+        "docs/public-docs/ko/app-developers/guides/interoperability/get-started.mdx",
+        "docs/public-docs/ko/notices/archive/stake-based-priority-ordering.mdx",
+        "docs/public-docs/ko/notices/index.mdx",
+        "docs/public-docs/ko/op-stack/introduction/op-stack.mdx",
+        "docs/public-docs/ko/releases/index.mdx",
+        "docs/public-docs/notices/archive/stake-based-priority-ordering.mdx",
+        "docs/public-docs/notices/index.mdx",
+        "docs/public-docs/op-stack/introduction/op-stack.mdx",
+        "docs/public-docs/releases/index.mdx",
+        "docs/public-docs/styles/homepage.css"
+      ]
     }
   ],
   "topContributors": [
@@ -174,6 +479,16 @@
       "summary": null
     },
     {
+      "username": "abcodeee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/273765751?u=f5b99944245228194760bac5590c912333270488&v=4",
+      "totalScore": 58.17575454648967,
+      "prScore": 58.17575454648967,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "geoknee",
       "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
       "totalScore": 56.90079888026305,
@@ -181,6 +496,36 @@
       "issueScore": 0,
       "reviewScore": 32.5,
       "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "pauldowman",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/17709?u=4829e9440317cd206fbde5eaeab866d1db79d8d1&v=4",
+      "totalScore": 55.701304501382225,
+      "prScore": 55.701304501382225,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "mintlify",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
+      "totalScore": 54.042419139649624,
+      "prScore": 53.60441913964962,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.43799999999999994,
+      "summary": null
+    },
+    {
+      "username": "maurelian",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/23033765?u=2e7a6d419d3bcf8c495155dad1fd1c7575eab951&v=4",
+      "totalScore": 50.48070992847437,
+      "prScore": 36.042709928474366,
+      "issueScore": 0,
+      "reviewScore": 14,
+      "commentScore": 0.43799999999999994,
       "summary": null
     },
     {
@@ -214,12 +559,42 @@
       "summary": null
     },
     {
+      "username": "claude",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/1236702?v=4",
+      "totalScore": 29.057600505453944,
+      "prScore": 29.057600505453944,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "falcorocks",
       "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
       "totalScore": 20.538573590279974,
       "prScore": 20.538573590279974,
       "issueScore": 0,
       "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "bitwiseguy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
+      "totalScore": 15,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 15,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "joshklop",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/31332481?v=4",
+      "totalScore": 14.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 14.5,
       "commentScore": 0,
       "summary": null
     },
@@ -234,10 +609,60 @@
       "summary": null
     },
     {
+      "username": "wwared",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
+      "totalScore": 10,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "Inphi",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/3516807?u=760e102e0dd9d0d8c7361293c2b6c326e5bbf61a&v=4",
+      "totalScore": 10,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "mds1",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
+      "totalScore": 9.7,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9.5,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "hdcesario-op",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/253914476?u=28d1b8b0573730d6a3f984d74672ed9521531aa3&v=4",
+      "totalScore": 9,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "digorithm",
       "avatarUrl": "https://avatars.githubusercontent.com/u/3484025?u=ba44cbc19627007c99a16ee3741044560ce916c7&v=4",
       "totalScore": 7.779949357461536,
       "prScore": 7.779949357461536,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "pauldelucia",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/69597248?u=5d65291540f32d8357a68d29c8f14627fe6ec20a&v=4",
+      "totalScore": 6.85661228866811,
+      "prScore": 6.85661228866811,
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0,
@@ -254,8 +679,28 @@
       "summary": null
     },
     {
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "raffaele-oplabs",
       "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "opkargig",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/351258109?u=48c021be6a1234600161002dd523d30a3b25b099&v=4",
       "totalScore": 5,
       "prScore": 0,
       "issueScore": 0,
@@ -312,11 +757,21 @@
       "reviewScore": 0,
       "commentScore": 0.2,
       "summary": null
+    },
+    {
+      "username": "Wazabie",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
     }
   ],
-  "newPRs": 5,
-  "mergedPRs": 3,
+  "newPRs": 18,
+  "mergedPRs": 22,
   "newIssues": 2,
-  "closedIssues": 1,
-  "activeContributors": 22
+  "closedIssues": 6,
+  "activeContributors": 36
 }
