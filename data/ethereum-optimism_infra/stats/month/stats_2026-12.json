@@ -5,7 +5,7 @@
     "intervalType": "month"
   },
   "repository": "ethereum-optimism/infra",
-  "overview": "From 2026-12-01 to 2027-01-01, ethereum-optimism/infra had 13 new PRs (6 merged), 1 new issues, and 30 active contributors.",
+  "overview": "From 2026-12-01 to 2027-01-01, ethereum-optimism/infra had 19 new PRs (14 merged), 1 new issues, and 32 active contributors.",
   "topIssues": [
     {
       "id": "I_kwDOL-xLQ88AAAABkkZUkg",
@@ -53,40 +53,40 @@
       "body": "## Summary\n\nAdds an optional per-attempt timeout with retries to op-signer's KMS calls. If one KMS call stalls, op-signer cancels the stalled attempt after a short time and tries again. Today it holds the signature until the client gives up. The feature is off by default.\n\n## Why?\n\n**Problem:** A KMS call can stall on one slow backend while other calls to the same key stay fast. We saw this in production. For most of a day, about 2 percent of the signing calls of one block signer took more than 5 s. The median stayed normal. Each stalled call held a block signature for 5 s, until the client cancelled and retried. So those blocks reached peers about 5 s late.\n\n**Impact:** With `1s` and 3 attempts, a stalled call costs about 1 s instead of 5 s, and the client no longer gets an error.\n\n## What happens at 5 s today\n\nop-signer passes the incoming request context straight to the KMS sign call and has no shorter timeout of its own. The block-signing client closes its request after 5 s. op-signer then logs `duration=5.0s ... GCP KMS sign request failed: rpc error: code = Canceled desc = context canceled`. The client retries `signBlockPayload`, the new call usually reaches a healthy backend, and the block is signed about 5 s late.\n\n```mermaid\nsequenceDiagram\n    participant S as Sequencer\n    participant O as op-signer\n    participant K as KMS (stalled backend)\n    participant H as KMS (healthy backend)\n    S->>O: opsigner_signBlockPayload\n    O->>K: AsymmetricSign\n    Note over K: no answer\n    Note over S,K: t = 5 s: the sequencer cancels the request\n    O-->>S: error: context canceled\n    S->>O: opsigner_signBlockPayload (retry)\n    O->>H: AsymmetricSign\n    H-->>O: signature (tens of ms)\n    O-->>S: signature, block about 5 s late\n```\n\n## What happens with this change (`1s`, 3 attempts)\n\n```mermaid\nsequenceDiagram\n    participant S as Sequencer\n    participant O as op-signer\n    participant K as KMS (stalled backend)\n    participant H as KMS (healthy backend)\n    S->>O: opsigner_signBlockPayload\n    O->>K: attempt 1: AsymmetricSign\n    Note over O,K: t = 1 s: attempt timeout, op-signer cancels attempt 1\n    O->>H: attempt 2: AsymmetricSign\n    H-->>O: signature (tens of ms)\n    O-->>S: signature at about 1.05 s, no error\n```\n\nTime scale for one stalled call (one character is 125 ms):\n\n```\n            0 s     1 s     2 s     3 s     4 s     5 s     6 s\n            |-------|-------|-------|-------|-------|-------|\nToday       [============= attempt stalls ==========]x  retry by client -> signed at about 5.05 s\nThis change [=stall=]x attempt 2 -> signed at about 1.05 s\n                     ^ op-signer cancels attempt 1 at 1 s\n```\n\nThe client's 5 s deadline still applies with this change. op-signer derives each attempt from the request context, so it stops as soon as the client cancels or its deadline ends. If all 3 attempts stall, op-signer returns an error at about 3 s, and the client retries as it does today.\n\n## Why these values\n\nThe suggested setting for block signers is `OP_SIGNER_KMS_ATTEMPT_TIMEOUT=1s` and `OP_SIGNER_KMS_MAX_ATTEMPTS=3`. The values come from 30 days of KMS latency on our production signing keys.\n\n**Attempt timeout: 1 s.** It must be well above normal latency, so that healthy calls are not cut. It must also be well below 5 s, so that a retry fits.\n\n| Timeout | Healthy calls cut and retried | Delay per stalled call | Attempts that fit in 5 s |\n|---|---|---|---|\n| 500 ms | about 0.1 percent | 0.5 s | up to 9 |\n| 1 s | about 0.01 percent | 1 s | up to 4 |\n| 2 s | fewer | 2 s | 2 |\n\n- The p99.9 of a sign call on our busiest keys is 0.5 to 0.65 s, so 1 s is above almost all healthy calls.\n- 500 ms cuts 10 times more healthy calls, and it is close to the normal latency of keys in a distant region.\n- 2 s doubles the delay per stall and leaves room for only 2 attempts.\n- One GCP attempt is two KMS calls in a row: `GetPublicKey`, then `AsymmetricSign`. The numbers above are per call, so the real share of healthy attempts cut is somewhat higher. At a median of a few tens of ms per call, two calls still fit well inside 1 s.\n\n**Max attempts: 3.** `attempt timeout × attempts` must stay under the client's 5 s, with room for the network and the client's own work.\n- 3 × 1 s = 3 s leaves 2 s spare.\n- 5 × 1 s = 5 s: attempts 4 and 5 can never finish before the client cancels.\n- Assume that a new attempt has the same 2 percent chance of reaching the stalled backend as any call. Then all 3 attempts stall about 0.001 percent of the time. This assumes that KMS routes each new call independently.\n\n**No backoff between attempts.** A retry starts at once. Each retry already waits a full attempt timeout, so retries cannot come in a fast burst. A delay only uses up the client's 5 s budget. In the case we saw, the slow backend stayed slow for hours, so waiting does not help. Inside each attempt, the KMS Go client keeps its own backoff for `Unavailable` and `DeadlineExceeded` errors from the server.\n\n## What changed?\n\n- `provider/retry.go`: `WithRetry` wraps any `SignatureProvider` (GCP, AWS, local). It covers `SignDigest` and `GetPublicKey`. It retries only an attempt that hit its own timeout while the caller still waits. Other errors, a cancelled caller, and a caller whose deadline passed return at once.\n- `config.go`: new flags `--kms.attempt-timeout` (`OP_SIGNER_KMS_ATTEMPT_TIMEOUT`, default `0`, off) and `--kms.max-attempts` (`OP_SIGNER_KMS_MAX_ATTEMPTS`, default `3`). op-signer refuses to start with a timeout under `100ms` or more than 10 attempts.\n- New counter `signer_kms_attempt_timeouts_total{result}`. `result=\"retried\"` means a new attempt started. `result=\"exhausted\"` means the last attempt timed out.\n- New counter `signer_kms_calls_with_timeout_total{outcome}`, one count per call that had a timed-out attempt: `succeeded`, `failed`, or `caller_ended`. It shows whether the retries help.\n- If the feature is on, both counters start at zero. So alerts with `increase()` see the first event.\n- `service.NewSignerService` takes the retry config. README section for the flags, the metrics, and the limits.\n\n## Risks and rollout\n\n- Off by default. Nothing changes until a deployment sets `OP_SIGNER_KMS_ATTEMPT_TIMEOUT`.\n- Retrying is safe: signing has no side effects. A new attempt only gives another valid signature of the same digest.\n- In a broad KMS slowdown where every call takes over 1 s, each signature makes up to 3 KMS calls instead of 1.\n- The retries hide a KMS stall from latency-based alerts. Alert on the new counters before you turn the feature on.\n- Suggested rollout: one test network first, then the rest. To roll back, set `OP_SIGNER_KMS_ATTEMPT_TIMEOUT=0` or unset it.\n\n## Testing\n\n- 13 new unit tests in `provider/retry_test.go` and 2 in `config_test.go`, run with `-race`, and 10 times with `-shuffle=on`. Each test uses its own counters. They cover:\n  - a stalled first attempt that then succeeds (and that the attempt lasts the configured timeout), all attempts stalling, and a single attempt\n  - no retry on other errors, and another error after a timeout\n  - the caller's deadline, and a caller that leaves during a retry\n  - the real GCP provider with a mocked KMS client whose `GetPublicKey` stalls once\n  - config validation, and reading the flags from `OP_SIGNER_KMS_*`\n- `go vet`, `golangci-lint` (0 issues), and `go mod tidy` (no change).\n- Built the binary, read the new flags in `--help`, and saw the startup error for a negative timeout.\n- Not tested against real Cloud KMS yet. The first rollout step on a test network does that.\n\n## Independent review\n\nA separate review of the branch found no blockers and no major issues. `fd7de21` fixes its findings:\n- a per-call outcome counter\n- no `operation` label (the service only calls `SignDigest`)\n- bounds on the flags, and error context after a timeout\n- documentation of two KMS calls per attempt, and of the KMS client's own retries\n- tests that do not depend on test order\n\nTwo suggestions are left for follow-ups:\n- Cache the public key per key name (#837). It halves the KMS calls per signature and the exposure to a stalled backend.\n- A retry budget or hedged requests, to limit extra KMS load in a broad outage. Today the limit is `max-attempts`.\n\n## Notes for reviewers\n\nStart with `provider/retry.go` (the loop in `do`), then the tests.\n",
       "repository": "ethereum-optimism/infra",
       "createdAt": "2026-12-02T15:00:50Z",
-      "mergedAt": null,
+      "mergedAt": "2026-12-03T12:17:23Z",
       "additions": 573,
       "deletions": 4
     },
     {
-      "id": "PR_kwDOL-xLQ88AAAABTg48BA",
-      "title": "feat(proxyd): reject transactions without a validation verdict by default",
-      "author": "sebastianst",
-      "number": 832,
-      "body": "Stacked on #814, as a counter-proposal to merge into it.\n\n#814 makes a transaction without a verdict follow `fail_open`. With `fail_open = true`, the default, such a transaction is still forwarded. This instead treats a missing verdict as rejected, whatever `fail_open` is set to, and adds an opt-out:\n\n```toml\n[tx_validation_middleware]\nallow_missing_verdicts = true\n```\n\n| Case | Decided by | Default |\n| --- | --- | --- |\n| Validation service fails | `fail_open` | pass |\n| A transaction has no verdict | `allow_missing_verdicts` | reject |\n\nThe two settings are independent, so an operator can stay fail-open for outages and still reject a transaction the service gave no verdict for. An operator whose middleware only returns the unauthorized hashes sets `allow_missing_verdicts = true`, and can then also run `fail_open = false`, which #814 alone rejects every request for.\n\nChanges to #814:\n\n- The `tx_validation_results_total` results are `missing_verdict_rejected` and `missing_verdict_allowed`, replacing `missing_verdict_fail_open` and `missing_verdict_fail_closed`.\n- `validateTransactions` becomes a method of the middleware module, which holds both settings, so they are no longer passed as arguments. That is why the existing test call sites change.\n- The changelog entry moves to Minor Changes and describes the new default.\n\nAn unauthorized verdict for another transaction in the request still takes precedence.\n\nContext: ethereum-optimism/core-team#3680\n\n🤖 *Co-created with Claude Opus 5.5 and Claude Fable 5.2*\n",
+      "id": "PR_kwDOL-xLQ88AAAABTxL41g",
+      "title": "feat(proxyd): multicall health filter and multicall_timeout (default 2s)",
+      "author": "yashvardhan-kukreja",
+      "number": 838,
+      "body": "## Problem\r\n\r\nWith `routing_strategy = \"multicall\"` and `multicall_rpc_error_check = true`, a common answer to\r\n`eth_sendRawTransaction` is an RPC error (`already known`, `nonce too low`). In that case multicall\r\nwaits for every backend, so latency equals the slowest backend's. It also sends to backends that\r\n`IsHealthy()` already reports as unhealthy. In some situations, it's been that p99 sit at 30s while one of three backends was restarting: the other two answered \"already known\" in ~2ms.\r\n\r\n## Change\r\n\r\n- Multicall skips unhealthy backends, falling back to all of them if none are healthy.\r\n- New backend group option `multicall_timeout` (default `2s`, `\"0s\"` disables). Once it elapses,\r\n  an RPC error reply that has already arrived is returned instead of waiting for the rest. If none\r\n  has arrived, the first one to arrive is returned. Transport errors alone don't end the wait, and\r\n  backend calls are never cancelled.\r\n- New metrics: `proxyd_backend_group_multicall_timeouts_total`, `proxyd_backend_group_multicall_skipped_total`.\r\n\r\n**Behaviour change:** this applies to every multicall group by default. Set `multicall_timeout = \"0s\"`\r\nto keep the old behaviour.",
       "repository": "ethereum-optimism/infra",
-      "createdAt": "2026-12-02T10:24:57Z",
+      "createdAt": "2026-12-03T06:58:43Z",
       "mergedAt": null,
-      "additions": 212,
-      "deletions": 69
+      "additions": 504,
+      "deletions": 3
     },
     {
-      "id": "PR_kwDOL-xLQ88AAAABTjFoVA",
-      "title": "proxyd: validate filter params in rewriter",
-      "author": "falcorocks",
-      "number": 834,
-      "body": "## Summary\n\n- Return an invalid params error when `eth_getLogs` or `eth_newFilter` is called without a filter object.\n- Recover from panics in WS request processing so a single malformed request does not affect the connection handler.\n- Add unit and integration tests covering missing filter parameters on HTTP and WS paths.",
+      "id": "PR_kwDOL-xLQ88AAAABT0v2Lg",
+      "title": "fix(op-conductor-ops): finish an incomplete bootstrap instead of skipping it",
+      "author": "nonsense",
+      "number": 839,
+      "body": "**Description**\n\n`bootstrap-cluster` treated a cluster as already bootstrapped when every sequencer was healthy and one was active. A retried bootstrap Job can see exactly that before it has finished: its own first attempt force-starts the leader, then a later attempt finds it healthy and active. That attempt exits 0 without running `update-cluster-membership` or `resume`, so the other sequencers never join raft and the cluster has no failover.\n\nThis happened to both chains of the `kona-interop-1` devnet on 2026-11-30. On each chain the Job:\n1. force-started `seq-0` and waited for all sequencers to be healthy, which could not happen before L2 genesis;\n2. timed out about 10 times, with Kubernetes retrying each time;\n3. logged \"All sequencers are already healthy. Skipping bootstrap.\" and exited 0, about 45 minutes before L2 genesis.\n\n`seq-1` and `seq-2` logged \"no known peers, aborting election\" and never joined. Chain 0 was fixed by hand on 12-01. Chain 1 halted on 12-03: the leader's conductor saw one failed health check, stopped sequencing, and could not hand leadership to anyone (\"cannot find peer\").\n\n**Change**\n\nThe skip now also requires the leader's raft membership to contain every configured sequencer with its configured voting status. That is the same rule `update-cluster-membership` uses, now in a helper, `membership_mismatches`.\n\nWhen the membership doesn't match, the Job logs which sequencers are missing or have the wrong voting status, then continues with the existing flow:\n- no force-start, because a sequencer is already active;\n- wait for health (already healthy);\n- `update-cluster-membership`, then `resume`.\n\nBehaviour for other cases:\n- **Fully bootstrapped cluster:** still skips. Conductors an operator paused on it are left alone.\n- **Membership doesn't match, leader's conductor active:** the existing guard exits 1 (\"Current leader is active\"). Nothing is changed, but the Job now fails visibly where it used to skip.\n- **No conductor reports itself leader:** the Job can't check membership, so it exits 1 (\"Could not find current leader\") and retries instead of skipping.\n- **Every skip:** now makes one `conductor_clusterMembership` call to the leader. If that call fails, the Job fails and retries instead of skipping.\n\n**Tests**\n\nThis adds pytest and the package's first tests, `op-conductor-ops/tests/test_bootstrap_cluster.py`, and runs them in the `op-conductor-ops-lint` CI job. The tests use stand-in sequencers on a real `Network`, with `get_network`, `update_cluster_membership`, `resume` and `force_active_sequencer` patched out. Cases:\n- membership matches, conductors active or paused → skips and calls nothing;\n- only the leader is a member → updates membership and resumes;\n- one sequencer has the wrong voting status → updates membership and resumes;\n- a sequencer configured as a non-voter is a non-voter → skips;\n- no leader → exits 1 and calls nothing.\n\nOn `main`, the two \"should continue\" cases fail with \"Skipping bootstrap.\" and exit 0; with this change all 6 pass. `black --check` is clean.\n\nThe lockfile change only adds pytest, iniconfig and pluggy, and marks two existing packages as also used by the dev group. No version changes.\n\n**Additional context**\n\nFor reviewers: when the membership doesn't match and the leader's conductor is paused, this resumes the conductors. A fresh bootstrap looks like that, but so could a cluster an operator paused while removing a member during an incident, if a deploy re-runs the Job. If that matters, the check could continue only when the leader is the sole member, which is what a fresh raft bootstrap looks like.\n\nFollow-up, not in this PR: netchef starts this Job before L2 genesis, so the first attempts can't succeed and start the leader early. netchef could wait for genesis before running it.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
       "repository": "ethereum-optimism/infra",
-      "createdAt": "2026-12-02T12:55:12Z",
-      "mergedAt": "2026-12-02T13:32:51Z",
-      "additions": 123,
-      "deletions": 0
+      "createdAt": "2026-12-03T11:15:03Z",
+      "mergedAt": null,
+      "additions": 222,
+      "deletions": 7
     }
   ],
   "codeChanges": {
-    "additions": 190,
-    "deletions": 8,
-    "files": 13,
-    "commitCount": 28
+    "additions": 1185,
+    "deletions": 306,
+    "files": 47,
+    "commitCount": 45
   },
   "completedItems": [
     {
@@ -105,6 +105,21 @@
       "body": "## Summary\nRequire cloud-security review for .github/chainguard.",
       "files": [
         ".github/CODEOWNERS"
+      ]
+    },
+    {
+      "title": "op-signer: retry KMS calls that exceed a per-attempt timeout",
+      "prNumber": 836,
+      "type": "other",
+      "body": "## Summary\n\nAdds an optional per-attempt timeout with retries to op-signer's KMS calls. If one KMS call stalls, op-signer cancels the stalled attempt after a short time and tries again. Today it holds the signature until the client gives up",
+      "files": [
+        "op-signer/README.md",
+        "op-signer/app.go",
+        "op-signer/config.go",
+        "op-signer/config_test.go",
+        "op-signer/provider/retry.go",
+        "op-signer/provider/retry_test.go",
+        "op-signer/service/service.go"
       ]
     },
     {
@@ -132,6 +147,43 @@
       ]
     },
     {
+      "title": "feat(proxyd): reject transactions without a validation verdict by default",
+      "prNumber": 832,
+      "type": "feature",
+      "body": "Stacked on #814, as a counter-proposal to merge into it.\n\n#814 makes a transaction without a verdict follow `fail_open`. With `fail_open = true`, the default, such a transaction is still forwarded. This instead treats a missing verdict as r",
+      "files": [
+        "proxyd/CHANGELOG.md",
+        "proxyd/example.config.toml",
+        "proxyd/integration_tests/testdata/tx_validation_middleware.toml",
+        "proxyd/integration_tests/tx_filter_test.go",
+        "proxyd/metrics.go",
+        "proxyd/server.go",
+        "proxyd/tx_filter_modules.go",
+        "proxyd/tx_filter_modules_test.go",
+        "proxyd/tx_validation_middleware.go",
+        "proxyd/tx_validation_middleware_test.go"
+      ]
+    },
+    {
+      "title": "security: Update dependency ws to v8.23.0 [SECURITY]",
+      "prNumber": 831,
+      "type": "other",
+      "body": "This PR contains the following updates:\n\n| Package | Change | [Age](https://docs.renovatebot.com/merge-confidence/) | [Confidence](https://docs.renovatebot.com/merge-confidence/) |\n|---|---|---|---|\n| [ws](https://redirect.github.com/websoc",
+      "files": [
+        "replica-healthcheck/package.json",
+        "replica-healthcheck/yarn.lock"
+      ]
+    },
+    {
+      "title": "security: Update dependency semver to v3.1.3 [SECURITY]",
+      "prNumber": 830,
+      "type": "other",
+      "body": "This PR contains the following updates:\n\n| Package | Change | [Age](https://docs.renovatebot.com/merge-confidence/) | [Confidence](https://docs.renovatebot.com/merge-confidence/) |\n|---|---|---|---|\n| [semver](https://redirect.github.com/py",
+      "files": [
+        "ops/tag-service/requirements.txt"
+      ]
+    },
+    {
       "title": "ci: bump factory reusable workflows to latest main",
       "prNumber": 828,
       "type": "tests",
@@ -141,6 +193,18 @@
         ".github/workflows/dependency-review.yml",
         ".github/workflows/policy-bot-policy.yaml",
         ".github/workflows/renovate.yaml"
+      ]
+    },
+    {
+      "title": "fix(proxyd): apply the interop access-list limit to the forwarded list",
+      "prNumber": 827,
+      "type": "bugfix",
+      "body": "proxyd deduplicated an interop transaction's access list and applied `access_list_size_limit` to the deduplicated copy, but it forwards the signed transaction unchanged. A transaction that repeats one valid entry hundreds of times passed th",
+      "files": [
+        "proxyd/integration_tests/interop_validation_test.go",
+        "proxyd/interop.go",
+        "proxyd/interop_strategy.go",
+        "proxyd/server.go"
       ]
     },
     {
@@ -154,84 +218,175 @@
         ".github/workflows/policy-bot-policy.yaml",
         ".policy.yml"
       ]
+    },
+    {
+      "title": "deps: bump golang.org/x/crypto to v0.59.0",
+      "prNumber": 842,
+      "type": "other",
+      "body": "## Summary\n\nBumps golang.org/x/crypto to v0.59.0 across Go modules, with transitive golang.org/x updates from go mod tidy. Supersedes #801, which conflicts with main.\n",
+      "files": [
+        "op-conductor-mon/go.mod",
+        "op-conductor-mon/go.sum",
+        "op-signer/go.mod",
+        "op-signer/go.sum",
+        "op-txproxy/go.mod",
+        "op-txproxy/go.sum",
+        "op-ufm/go.mod",
+        "op-ufm/go.sum",
+        "peer-mgmt-service/go.mod",
+        "peer-mgmt-service/go.sum",
+        "proxyd/go.mod",
+        "proxyd/go.sum"
+      ]
+    },
+    {
+      "title": "replica-healthcheck: bump cross-spawn to 7.1.2",
+      "prNumber": 841,
+      "type": "other",
+      "body": "## Summary\n\n- Bumps the transitive `cross-spawn` dependency in `replica-healthcheck/yarn.lock` from 7.0.6 to 7.1.2.\n- Addresses GHSA-ghv9-86vm-4v8m, which is fixed in cross-spawn 7.1.0.\n- The existing dependent ranges (`^7.0.0`, `^7.0.3`, `",
+      "files": [
+        "replica-healthcheck/yarn.lock"
+      ]
+    },
+    {
+      "title": "chore: remove repository-local policy-bot files",
+      "prNumber": 840,
+      "type": "other",
+      "body": "## Summary\n\nRemoves the policy-bot configuration files that are unused in this repository: `.policy.yml`, `.github/policy-bot-values.yml`, and `.github/workflows/policy-bot-policy.yaml`. The matching `/.policy.yml` CODEOWNERS entry is remov",
+      "files": [
+        ".github/CODEOWNERS",
+        ".github/policy-bot-values.yml",
+        ".github/workflows/policy-bot-policy.yaml",
+        ".policy.yml"
+      ]
     }
   ],
   "topContributors": [
     {
       "username": "sebastianst",
       "avatarUrl": "https://avatars.githubusercontent.com/u/2607372?u=b72d05409d41d8654c6c8c7c174d8534297757dd&v=4",
-      "totalScore": 427.0572113976866,
-      "prScore": 335.37721139768666,
+      "totalScore": 544.8846422741985,
+      "prScore": 434.3646422741985,
       "issueScore": 4,
-      "reviewScore": 87,
-      "commentScore": 0.6799999999999999,
+      "reviewScore": 105.5,
+      "commentScore": 1.02,
       "summary": null
     },
     {
       "username": "falcorocks",
       "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
-      "totalScore": 223.96182469380554,
-      "prScore": 223.96182469380554,
+      "totalScore": 432.06884949449517,
+      "prScore": 407.06884949449517,
       "issueScore": 0,
-      "reviewScore": 0,
+      "reviewScore": 25,
       "commentScore": 0,
       "summary": null
     },
     {
       "username": "geoknee",
       "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
-      "totalScore": 164.03166466251128,
+      "totalScore": 178.53166466251128,
       "prScore": 95.75366466251127,
       "issueScore": 2,
-      "reviewScore": 65.5,
+      "reviewScore": 80,
       "commentScore": 0.7779999999999999,
+      "summary": null
+    },
+    {
+      "username": "nonsense",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/50459?u=5dec4acc1aaa51471b718aa578918f3f0970282c&v=4",
+      "totalScore": 166.72713468849093,
+      "prScore": 104.22713468849095,
+      "issueScore": 0,
+      "reviewScore": 62.5,
+      "commentScore": 0,
       "summary": null
     },
     {
       "username": "karlfloersch",
       "avatarUrl": "https://avatars.githubusercontent.com/u/706123?u=7139cab162926014e8b6dcbf7dc5dee2e4708cbc&v=4",
-      "totalScore": 118.01206098183812,
+      "totalScore": 122.71206098183812,
       "prScore": 118.01206098183812,
       "issueScore": 0,
-      "reviewScore": 0,
-      "commentScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0.2,
       "summary": null
     },
     {
       "username": "joshklop",
       "avatarUrl": "https://avatars.githubusercontent.com/u/31332481?v=4",
-      "totalScore": 88.5437738965761,
-      "prScore": 59.5437738965761,
+      "totalScore": 110.46329512325525,
+      "prScore": 66.46329512325525,
       "issueScore": 0,
-      "reviewScore": 29,
+      "reviewScore": 44,
       "commentScore": 0,
       "summary": null
     },
     {
-      "username": "pcw109550",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/29061389?u=37a4f55d3c4ccdc2e3ec9bd138c959e03bdb695a&v=4",
-      "totalScore": 69.00822267050202,
-      "prScore": 64.00822267050202,
+      "username": "bitwiseguy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
+      "totalScore": 102.3977738965761,
+      "prScore": 51.3977738965761,
       "issueScore": 0,
-      "reviewScore": 5,
+      "reviewScore": 51,
       "commentScore": 0,
       "summary": null
     },
     {
       "username": "digorithm",
       "avatarUrl": "https://avatars.githubusercontent.com/u/3484025?u=ba44cbc19627007c99a16ee3741044560ce916c7&v=4",
-      "totalScore": 62.02831811471631,
-      "prScore": 62.02831811471631,
+      "totalScore": 92.69814548572953,
+      "prScore": 87.49814548572954,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "raffaele-oplabs",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
+      "totalScore": 90,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 90,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "yashvardhan-kukreja",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
+      "totalScore": 86.59904966050172,
+      "prScore": 72.39904966050172,
+      "issueScore": 0,
+      "reviewScore": 14,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "mintlify",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
+      "totalScore": 85.9087983664875,
+      "prScore": 85.0327983664875,
       "issueScore": 0,
       "reviewScore": 0,
+      "commentScore": 0.8759999999999999,
+      "summary": null
+    },
+    {
+      "username": "pcw109550",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/29061389?u=37a4f55d3c4ccdc2e3ec9bd138c959e03bdb695a&v=4",
+      "totalScore": 74.00822267050202,
+      "prScore": 64.00822267050202,
+      "issueScore": 0,
+      "reviewScore": 10,
       "commentScore": 0,
       "summary": null
     },
     {
       "username": "pauldowman",
       "avatarUrl": "https://avatars.githubusercontent.com/u/17709?u=4829e9440317cd206fbde5eaeab866d1db79d8d1&v=4",
-      "totalScore": 61.38791679005033,
-      "prScore": 61.38791679005033,
+      "totalScore": 73.39378292682733,
+      "prScore": 73.39378292682733,
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0,
@@ -240,21 +395,21 @@
     {
       "username": "maurelian",
       "avatarUrl": "https://avatars.githubusercontent.com/u/23033765?u=2e7a6d419d3bcf8c495155dad1fd1c7575eab951&v=4",
-      "totalScore": 60.48070992847437,
+      "totalScore": 65.48070992847437,
       "prScore": 36.042709928474366,
       "issueScore": 0,
-      "reviewScore": 24,
+      "reviewScore": 29,
       "commentScore": 0.43799999999999994,
       "summary": null
     },
     {
-      "username": "raffaele-oplabs",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
-      "totalScore": 60,
+      "username": "wwared",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
+      "totalScore": 61.7,
       "prScore": 0,
       "issueScore": 0,
-      "reviewScore": 60,
-      "commentScore": 0,
+      "reviewScore": 61.5,
+      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -264,26 +419,6 @@
       "prScore": 58.17575454648967,
       "issueScore": 0,
       "reviewScore": 0,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "nonsense",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/50459?u=5dec4acc1aaa51471b718aa578918f3f0970282c&v=4",
-      "totalScore": 57.31291945891819,
-      "prScore": 23.312919458918188,
-      "issueScore": 0,
-      "reviewScore": 34,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "wwared",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
-      "totalScore": 56.5,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 56.5,
       "commentScore": 0,
       "summary": null
     },
@@ -298,13 +433,13 @@
       "summary": null
     },
     {
-      "username": "mintlify",
-      "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
-      "totalScore": 54.042419139649624,
-      "prScore": 53.60441913964962,
+      "username": "Inphi",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/3516807?u=760e102e0dd9d0d8c7361293c2b6c326e5bbf61a&v=4",
+      "totalScore": 53.51915686865115,
+      "prScore": 14.81915686865115,
       "issueScore": 0,
-      "reviewScore": 0,
-      "commentScore": 0.43799999999999994,
+      "reviewScore": 38.5,
+      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -315,6 +450,36 @@
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "mds1",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
+      "totalScore": 49.56407608489522,
+      "prScore": 35.36407608489522,
+      "issueScore": 0,
+      "reviewScore": 14,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "jelias2",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/19310318?u=5379d59e88f8cb95ef750ee49504db394d84ad5a&v=4",
+      "totalScore": 48.544390899141376,
+      "prScore": 22.044390899141373,
+      "issueScore": 2,
+      "reviewScore": 24.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "aakoshh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
+      "totalScore": 48.2437738965761,
+      "prScore": 43.5437738965761,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -348,6 +513,16 @@
       "summary": null
     },
     {
+      "username": "0xiamflux",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
+      "totalScore": 36.66276301206815,
+      "prScore": 36.66276301206815,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "nove-renovate",
       "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
       "totalScore": 30.947201417132426,
@@ -368,13 +543,13 @@
       "summary": null
     },
     {
-      "username": "jelias2",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/19310318?u=5379d59e88f8cb95ef750ee49504db394d84ad5a&v=4",
-      "totalScore": 21.5,
-      "prScore": 0,
-      "issueScore": 2,
-      "reviewScore": 19.5,
-      "commentScore": 0,
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 25.463180262308082,
+      "prScore": 15.763180262308081,
+      "issueScore": 0,
+      "reviewScore": 9.5,
+      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -388,33 +563,13 @@
       "summary": null
     },
     {
-      "username": "bitwiseguy",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
-      "totalScore": 15,
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 14.5,
       "prScore": 0,
       "issueScore": 0,
-      "reviewScore": 15,
+      "reviewScore": 14.5,
       "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "Inphi",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/3516807?u=760e102e0dd9d0d8c7361293c2b6c326e5bbf61a&v=4",
-      "totalScore": 15,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 15,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "yashvardhan-kukreja",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
-      "totalScore": 14.2,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 14,
-      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -428,13 +583,23 @@
       "summary": null
     },
     {
-      "username": "mds1",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
-      "totalScore": 9.7,
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 11.959437870328182,
+      "prScore": 11.959437870328182,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xOneTony",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/112496816?u=774dc2790ed3cdafdad8d496326cd5e7b20c3c66&v=4",
+      "totalScore": 9.5,
       "prScore": 0,
       "issueScore": 0,
       "reviewScore": 9.5,
-      "commentScore": 0.2,
+      "commentScore": 0,
       "summary": null
     },
     {
@@ -468,16 +633,6 @@
       "summary": null
     },
     {
-      "username": "sjonpaulbrown",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
-      "totalScore": 5,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 5,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
       "username": "Ethnical",
       "avatarUrl": "https://avatars.githubusercontent.com/u/23560242?u=9ed72d81ef2ef3f0b627c89a24c0e86e9108ff75&v=4",
       "totalScore": 5,
@@ -488,23 +643,13 @@
       "summary": null
     },
     {
-      "username": "sbvegan",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
-      "totalScore": 4.7,
+      "username": "francodoneddu-ctrl",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/258615412?v=4",
+      "totalScore": 2,
       "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 4.5,
-      "commentScore": 0.2,
-      "summary": null
-    },
-    {
-      "username": "aakoshh",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
-      "totalScore": 4.7,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 4.5,
-      "commentScore": 0.2,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
       "summary": null
     },
     {
@@ -538,9 +683,9 @@
       "summary": null
     }
   ],
-  "newPRs": 13,
-  "mergedPRs": 6,
+  "newPRs": 19,
+  "mergedPRs": 14,
   "newIssues": 1,
   "closedIssues": 0,
-  "activeContributors": 30
+  "activeContributors": 32
 }

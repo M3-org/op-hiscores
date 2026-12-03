@@ -5,7 +5,7 @@
     "intervalType": "day"
   },
   "repository": "ethereum-optimism/infra",
-  "overview": "From 2026-12-02 to 2026-12-03, ethereum-optimism/infra had 9 new PRs (3 merged), 1 new issues, and 22 active contributors.",
+  "overview": "From 2026-12-02 to 2026-12-03, ethereum-optimism/infra had 9 new PRs (5 merged), 1 new issues, and 24 active contributors.",
   "topIssues": [
     {
       "id": "I_kwDOL-xLQ88AAAABkkZUkg",
@@ -41,7 +41,7 @@
       "body": "## Summary\n\nAdds an optional per-attempt timeout with retries to op-signer's KMS calls. If one KMS call stalls, op-signer cancels the stalled attempt after a short time and tries again. Today it holds the signature until the client gives up. The feature is off by default.\n\n## Why?\n\n**Problem:** A KMS call can stall on one slow backend while other calls to the same key stay fast. We saw this in production. For most of a day, about 2 percent of the signing calls of one block signer took more than 5 s. The median stayed normal. Each stalled call held a block signature for 5 s, until the client cancelled and retried. So those blocks reached peers about 5 s late.\n\n**Impact:** With `1s` and 3 attempts, a stalled call costs about 1 s instead of 5 s, and the client no longer gets an error.\n\n## What happens at 5 s today\n\nop-signer passes the incoming request context straight to the KMS sign call and has no shorter timeout of its own. The block-signing client closes its request after 5 s. op-signer then logs `duration=5.0s ... GCP KMS sign request failed: rpc error: code = Canceled desc = context canceled`. The client retries `signBlockPayload`, the new call usually reaches a healthy backend, and the block is signed about 5 s late.\n\n```mermaid\nsequenceDiagram\n    participant S as Sequencer\n    participant O as op-signer\n    participant K as KMS (stalled backend)\n    participant H as KMS (healthy backend)\n    S->>O: opsigner_signBlockPayload\n    O->>K: AsymmetricSign\n    Note over K: no answer\n    Note over S,K: t = 5 s: the sequencer cancels the request\n    O-->>S: error: context canceled\n    S->>O: opsigner_signBlockPayload (retry)\n    O->>H: AsymmetricSign\n    H-->>O: signature (tens of ms)\n    O-->>S: signature, block about 5 s late\n```\n\n## What happens with this change (`1s`, 3 attempts)\n\n```mermaid\nsequenceDiagram\n    participant S as Sequencer\n    participant O as op-signer\n    participant K as KMS (stalled backend)\n    participant H as KMS (healthy backend)\n    S->>O: opsigner_signBlockPayload\n    O->>K: attempt 1: AsymmetricSign\n    Note over O,K: t = 1 s: attempt timeout, op-signer cancels attempt 1\n    O->>H: attempt 2: AsymmetricSign\n    H-->>O: signature (tens of ms)\n    O-->>S: signature at about 1.05 s, no error\n```\n\nTime scale for one stalled call (one character is 125 ms):\n\n```\n            0 s     1 s     2 s     3 s     4 s     5 s     6 s\n            |-------|-------|-------|-------|-------|-------|\nToday       [============= attempt stalls ==========]x  retry by client -> signed at about 5.05 s\nThis change [=stall=]x attempt 2 -> signed at about 1.05 s\n                     ^ op-signer cancels attempt 1 at 1 s\n```\n\nThe client's 5 s deadline still applies with this change. op-signer derives each attempt from the request context, so it stops as soon as the client cancels or its deadline ends. If all 3 attempts stall, op-signer returns an error at about 3 s, and the client retries as it does today.\n\n## Why these values\n\nThe suggested setting for block signers is `OP_SIGNER_KMS_ATTEMPT_TIMEOUT=1s` and `OP_SIGNER_KMS_MAX_ATTEMPTS=3`. The values come from 30 days of KMS latency on our production signing keys.\n\n**Attempt timeout: 1 s.** It must be well above normal latency, so that healthy calls are not cut. It must also be well below 5 s, so that a retry fits.\n\n| Timeout | Healthy calls cut and retried | Delay per stalled call | Attempts that fit in 5 s |\n|---|---|---|---|\n| 500 ms | about 0.1 percent | 0.5 s | up to 9 |\n| 1 s | about 0.01 percent | 1 s | up to 4 |\n| 2 s | fewer | 2 s | 2 |\n\n- The p99.9 of a sign call on our busiest keys is 0.5 to 0.65 s, so 1 s is above almost all healthy calls.\n- 500 ms cuts 10 times more healthy calls, and it is close to the normal latency of keys in a distant region.\n- 2 s doubles the delay per stall and leaves room for only 2 attempts.\n- One GCP attempt is two KMS calls in a row: `GetPublicKey`, then `AsymmetricSign`. The numbers above are per call, so the real share of healthy attempts cut is somewhat higher. At a median of a few tens of ms per call, two calls still fit well inside 1 s.\n\n**Max attempts: 3.** `attempt timeout × attempts` must stay under the client's 5 s, with room for the network and the client's own work.\n- 3 × 1 s = 3 s leaves 2 s spare.\n- 5 × 1 s = 5 s: attempts 4 and 5 can never finish before the client cancels.\n- Assume that a new attempt has the same 2 percent chance of reaching the stalled backend as any call. Then all 3 attempts stall about 0.001 percent of the time. This assumes that KMS routes each new call independently.\n\n**No backoff between attempts.** A retry starts at once. Each retry already waits a full attempt timeout, so retries cannot come in a fast burst. A delay only uses up the client's 5 s budget. In the case we saw, the slow backend stayed slow for hours, so waiting does not help. Inside each attempt, the KMS Go client keeps its own backoff for `Unavailable` and `DeadlineExceeded` errors from the server.\n\n## What changed?\n\n- `provider/retry.go`: `WithRetry` wraps any `SignatureProvider` (GCP, AWS, local). It covers `SignDigest` and `GetPublicKey`. It retries only an attempt that hit its own timeout while the caller still waits. Other errors, a cancelled caller, and a caller whose deadline passed return at once.\n- `config.go`: new flags `--kms.attempt-timeout` (`OP_SIGNER_KMS_ATTEMPT_TIMEOUT`, default `0`, off) and `--kms.max-attempts` (`OP_SIGNER_KMS_MAX_ATTEMPTS`, default `3`). op-signer refuses to start with a timeout under `100ms` or more than 10 attempts.\n- New counter `signer_kms_attempt_timeouts_total{result}`. `result=\"retried\"` means a new attempt started. `result=\"exhausted\"` means the last attempt timed out.\n- New counter `signer_kms_calls_with_timeout_total{outcome}`, one count per call that had a timed-out attempt: `succeeded`, `failed`, or `caller_ended`. It shows whether the retries help.\n- If the feature is on, both counters start at zero. So alerts with `increase()` see the first event.\n- `service.NewSignerService` takes the retry config. README section for the flags, the metrics, and the limits.\n\n## Risks and rollout\n\n- Off by default. Nothing changes until a deployment sets `OP_SIGNER_KMS_ATTEMPT_TIMEOUT`.\n- Retrying is safe: signing has no side effects. A new attempt only gives another valid signature of the same digest.\n- In a broad KMS slowdown where every call takes over 1 s, each signature makes up to 3 KMS calls instead of 1.\n- The retries hide a KMS stall from latency-based alerts. Alert on the new counters before you turn the feature on.\n- Suggested rollout: one test network first, then the rest. To roll back, set `OP_SIGNER_KMS_ATTEMPT_TIMEOUT=0` or unset it.\n\n## Testing\n\n- 13 new unit tests in `provider/retry_test.go` and 2 in `config_test.go`, run with `-race`, and 10 times with `-shuffle=on`. Each test uses its own counters. They cover:\n  - a stalled first attempt that then succeeds (and that the attempt lasts the configured timeout), all attempts stalling, and a single attempt\n  - no retry on other errors, and another error after a timeout\n  - the caller's deadline, and a caller that leaves during a retry\n  - the real GCP provider with a mocked KMS client whose `GetPublicKey` stalls once\n  - config validation, and reading the flags from `OP_SIGNER_KMS_*`\n- `go vet`, `golangci-lint` (0 issues), and `go mod tidy` (no change).\n- Built the binary, read the new flags in `--help`, and saw the startup error for a negative timeout.\n- Not tested against real Cloud KMS yet. The first rollout step on a test network does that.\n\n## Independent review\n\nA separate review of the branch found no blockers and no major issues. `fd7de21` fixes its findings:\n- a per-call outcome counter\n- no `operation` label (the service only calls `SignDigest`)\n- bounds on the flags, and error context after a timeout\n- documentation of two KMS calls per attempt, and of the KMS client's own retries\n- tests that do not depend on test order\n\nTwo suggestions are left for follow-ups:\n- Cache the public key per key name (#837). It halves the KMS calls per signature and the exposure to a stalled backend.\n- A retry budget or hedged requests, to limit extra KMS load in a broad outage. Today the limit is `max-attempts`.\n\n## Notes for reviewers\n\nStart with `provider/retry.go` (the loop in `do`), then the tests.\n",
       "repository": "ethereum-optimism/infra",
       "createdAt": "2026-12-02T15:00:50Z",
-      "mergedAt": null,
+      "mergedAt": "2026-12-03T12:17:23Z",
       "additions": 573,
       "deletions": 4
     },
@@ -53,7 +53,7 @@
       "body": "Stacked on #814, as a counter-proposal to merge into it.\n\n#814 makes a transaction without a verdict follow `fail_open`. With `fail_open = true`, the default, such a transaction is still forwarded. This instead treats a missing verdict as rejected, whatever `fail_open` is set to, and adds an opt-out:\n\n```toml\n[tx_validation_middleware]\nallow_missing_verdicts = true\n```\n\n| Case | Decided by | Default |\n| --- | --- | --- |\n| Validation service fails | `fail_open` | pass |\n| A transaction has no verdict | `allow_missing_verdicts` | reject |\n\nThe two settings are independent, so an operator can stay fail-open for outages and still reject a transaction the service gave no verdict for. An operator whose middleware only returns the unauthorized hashes sets `allow_missing_verdicts = true`, and can then also run `fail_open = false`, which #814 alone rejects every request for.\n\nChanges to #814:\n\n- The `tx_validation_results_total` results are `missing_verdict_rejected` and `missing_verdict_allowed`, replacing `missing_verdict_fail_open` and `missing_verdict_fail_closed`.\n- `validateTransactions` becomes a method of the middleware module, which holds both settings, so they are no longer passed as arguments. That is why the existing test call sites change.\n- The changelog entry moves to Minor Changes and describes the new default.\n\nAn unauthorized verdict for another transaction in the request still takes precedence.\n\nContext: ethereum-optimism/core-team#3680\n\n🤖 *Co-created with Claude Opus 5.5 and Claude Fable 5.2*\n",
       "repository": "ethereum-optimism/infra",
       "createdAt": "2026-12-02T10:24:57Z",
-      "mergedAt": null,
+      "mergedAt": "2026-12-02T18:11:48Z",
       "additions": 212,
       "deletions": 69
     },
@@ -70,23 +70,23 @@
       "deletions": 0
     },
     {
-      "id": "PR_kwDOL-xLQ88AAAABTiSyPg",
-      "title": "fix(proxyd): only check log ranges when max_block_range runs without consensus",
-      "author": "cryptokvc",
-      "number": 833,
-      "body": "**Description**\n\nWith `max_block_range` on a backend group that has no consensus poller, proxyd runs every request through the consensus tag rewriter with a chain head of 0 (`OverwriteNonConsensusRequests`, added in #494):\n\n- `eth_blockNumber` is answered locally with `\"0x0\"`\n- `eth_getBalance` / `eth_call` / `eth_getCode` / `eth_getTransactionCount` at `latest` / `safe` / `finalized` are rewritten to block 0, without any error\n- the same methods at any block number above 0 fail with `block is out of range`\n- `eth_getBlockByNumber(\"latest\")` is rejected with `block tags ... are not allowed when max_block_range is configured`\n\n`max_block_range` only limits log ranges, so non-consensus groups now check `eth_getLogs` and `eth_newFilter` and forward everything else unchanged. Consensus groups are not affected.\n\n**Tests**\n\nFour new subtests in `TestMaxBlockRangeWithoutConsensus` (`eth_blockNumber`, `eth_getBalance` at `latest` and at a number, `eth_getBlockByNumber` at `latest`), with those methods added to `max_block_range.toml`. They fail on main and pass with the fix. `go test .` and the max_block_range, rewrite and consensus integration tests pass, plus `go vet` and `gofmt`. Not tested: a real deployment.\n\n**Additional context**\n\nA changelog entry is added under Patch Changes.\n\n**Metadata**\n\n- No issue opened (small fix).\n\nThis change was written with help from an AI assistant (Claude Code) and reviewed before submitting.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nhttps://claude.ai/code/session_014cRzwuyJe8BGwXowsQ3kpw",
+      "id": "PR_kwDOL-xLQ88AAAABTUvd9A",
+      "title": "fix(proxyd): apply the interop access-list limit to the forwarded list",
+      "author": "geoknee",
+      "number": 827,
+      "body": "proxyd deduplicated an interop transaction's access list and applied `access_list_size_limit` to the deduplicated copy, but it forwards the signed transaction unchanged. A transaction that repeats one valid entry hundreds of times passed the limit and proxyd's own (cheap, deduplicated) filter check, and every repeat reached the execution layer's interop filter.\n\nThe limit now applies to the list as received. Deduplication still applies to proxyd's own filter call. A list that is both too long and malformed now gets \"access list out of bounds\" rather than a parse error. The comment that said op-interop-filter deduplicates entries itself was wrong at the time; it is corrected.\n\nThe default `access_list_size_limit` drops from 1000 to 192 keys: 64 accesses of up to three keys, the per-transaction limit op-reth and op-interop-filter now apply, so proxyd stops forwarding lists they would reject. No deployed config sets this value, so the default is what applies; operators who set it explicitly keep their value.\n\nThe deduplication integration test asserted the old order (10 entries passing a limit of 5); it now checks that the limit counts the forwarded entries and that the filter call still carries the deduplicated ones.\n\nCompanion changes in the monorepo: ethereum-optimism/optimism#24506 (op-interop-filter) and ethereum-optimism/optimism#24505 (op-reth).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
       "repository": "ethereum-optimism/infra",
-      "createdAt": "2026-12-02T12:04:04Z",
-      "mergedAt": null,
-      "additions": 53,
-      "deletions": 0
+      "createdAt": "2026-12-01T18:19:50Z",
+      "mergedAt": "2026-12-02T21:35:31Z",
+      "additions": 77,
+      "deletions": 35
     }
   ],
   "codeChanges": {
-    "additions": 130,
-    "deletions": 7,
-    "files": 9,
-    "commitCount": 19
+    "additions": 419,
+    "deletions": 111,
+    "files": 21,
+    "commitCount": 22
   },
   "completedItems": [
     {
@@ -114,6 +114,24 @@
       ]
     },
     {
+      "title": "feat(proxyd): reject transactions without a validation verdict by default",
+      "prNumber": 832,
+      "type": "feature",
+      "body": "Stacked on #814, as a counter-proposal to merge into it.\n\n#814 makes a transaction without a verdict follow `fail_open`. With `fail_open = true`, the default, such a transaction is still forwarded. This instead treats a missing verdict as r",
+      "files": [
+        "proxyd/CHANGELOG.md",
+        "proxyd/example.config.toml",
+        "proxyd/integration_tests/testdata/tx_validation_middleware.toml",
+        "proxyd/integration_tests/tx_filter_test.go",
+        "proxyd/metrics.go",
+        "proxyd/server.go",
+        "proxyd/tx_filter_modules.go",
+        "proxyd/tx_filter_modules_test.go",
+        "proxyd/tx_validation_middleware.go",
+        "proxyd/tx_validation_middleware_test.go"
+      ]
+    },
+    {
       "title": "ci: bump factory reusable workflows to latest main",
       "prNumber": 828,
       "type": "tests",
@@ -123,6 +141,18 @@
         ".github/workflows/dependency-review.yml",
         ".github/workflows/policy-bot-policy.yaml",
         ".github/workflows/renovate.yaml"
+      ]
+    },
+    {
+      "title": "fix(proxyd): apply the interop access-list limit to the forwarded list",
+      "prNumber": 827,
+      "type": "bugfix",
+      "body": "proxyd deduplicated an interop transaction's access list and applied `access_list_size_limit` to the deduplicated copy, but it forwards the signed transaction unchanged. A transaction that repeats one valid entry hundreds of times passed th",
+      "files": [
+        "proxyd/integration_tests/interop_validation_test.go",
+        "proxyd/interop.go",
+        "proxyd/interop_strategy.go",
+        "proxyd/server.go"
       ]
     }
   ],
@@ -155,6 +185,16 @@
       "issueScore": 2,
       "reviewScore": 33,
       "commentScore": 0.43799999999999994,
+      "summary": null
+    },
+    {
+      "username": "bitwiseguy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
+      "totalScore": 87.3977738965761,
+      "prScore": 51.3977738965761,
+      "issueScore": 0,
+      "reviewScore": 36,
+      "commentScore": 0,
       "summary": null
     },
     {
@@ -218,6 +258,16 @@
       "summary": null
     },
     {
+      "username": "aakoshh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
+      "totalScore": 43.5437738965761,
+      "prScore": 43.5437738965761,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "nonsense",
       "avatarUrl": "https://avatars.githubusercontent.com/u/50459?u=5dec4acc1aaa51471b718aa578918f3f0970282c&v=4",
       "totalScore": 43.31291945891819,
@@ -245,6 +295,16 @@
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "mds1",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
+      "totalScore": 35.36407608489522,
+      "prScore": 35.36407608489522,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
       "summary": null
     },
     {
@@ -314,6 +374,16 @@
       "prScore": 0,
       "issueScore": 0,
       "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 9.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9.5,
       "commentScore": 0,
       "summary": null
     },
@@ -389,8 +459,8 @@
     }
   ],
   "newPRs": 9,
-  "mergedPRs": 3,
+  "mergedPRs": 5,
   "newIssues": 1,
   "closedIssues": 0,
-  "activeContributors": 22
+  "activeContributors": 24
 }
