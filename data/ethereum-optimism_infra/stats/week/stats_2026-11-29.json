@@ -5,7 +5,7 @@
     "intervalType": "week"
   },
   "repository": "ethereum-optimism/infra",
-  "overview": "From 2026-11-29 to 2026-12-06, ethereum-optimism/infra had 22 new PRs (18 merged), 2 new issues, and 35 active contributors.",
+  "overview": "From 2026-11-29 to 2026-12-06, ethereum-optimism/infra had 23 new PRs (19 merged), 2 new issues, and 35 active contributors.",
   "topIssues": [
     {
       "id": "I_kwDOL-xLQ88AAAABj1PDzQ",
@@ -58,6 +58,18 @@
       "deletions": 17
     },
     {
+      "id": "PR_kwDOL-xLQ88AAAABUHUtIw",
+      "title": "bailiff: repush via the refs API and support token exchange auth",
+      "author": "falcorocks",
+      "number": 844,
+      "body": "## Summary\n\nBailiff no longer clones the repository or shells out to `git`. It now works through the GitHub API only, and can authenticate with short-lived GitHub App installation tokens.\n\n**Repush via the Git references API**\n- New `APIRepusher` creates `refs/heads/external-fork/<hash>` at the authorized commit with `Git.CreateRef`, and force-updates it with `Git.UpdateRef` when GitHub answers 422 because the ref already exists.\n- The startup clone, the working directory, `ShellRepusher`, `repush.sh` and the `--private-key-file` flag are removed. The image no longer installs `git`, `bash` or `openssh-client`.\n- The repush is now synchronous (a single API call), so the success commit status is only posted after the ref has been written. `AsyncRepusher` is removed.\n- The existing check that the requested SHA equals the PR head is unchanged.\n\n**Refuse changes to protected paths**\n- Before repushing, bailiff compares `<base sha>...<requested sha>` and refuses if any changed file (including the previous name of a renamed file) is under a `protected_paths` prefix. The default is `[\".github/\"]`; an explicit empty list disables the check.\n- The comparison is pinned to SHAs, so it cannot change between the head check and the repush. The compare endpoint lists at most 300 files, so a comparison with 300 or more files is refused as unverifiable.\n- A refusal is reported as a `failure` commit status on the requested commit with a short explanation. No comment is posted, so no Issues permission is needed.\n\n**Token exchange authentication**\n- `--github-token` is now optional. Exactly one of the static token or the token exchange settings must be configured.\n- With `--token-exchange-url`, `--token-exchange-audience`, `--token-exchange-identity` and optionally `--token-exchange-scope` (default: the configured `org`), bailiff fetches a Google-signed OIDC identity token from the GCE/GKE metadata server and exchanges it at an [Octo-STS](https://github.com/octo-sts/app) compatible endpoint: `GET <url>/sts/exchange?scope=<scope>&scopes=<scope>&identity=<identity>` with `Authorization: Bearer <id token>`, response `{\"token\": \"...\"}`. This matches the `Exchange` handler in [`pkg/octosts/octosts.go`](https://github.com/octo-sts/app/blob/dee10183501d26ba928f28dfd8b2bc03f222890a/pkg/octosts/octosts.go#L291-L306) and the request sent by the official action.\n- The token is exposed as an `oauth2.TokenSource`. The exchange response carries no expiry, so the token is cached for 45 minutes (installation tokens last one hour) and replaced earlier if GitHub returns 401, in which case the request is retried once.\n- The scope defaults to the organization because listing team members needs the organization permission `members: read`. Octo-STS answers an organization-scoped request from a trust policy in the organization's policy repository, and that single policy can grant the repository permissions (restricted with `repositories`) together with `members: read`, so one token serves all calls.\n\n**Permissions**\n- Contents read/write, commit statuses read/write, pull requests read, organization members read. No Workflows permission and no SSH deploy key.\n\n**Dependencies**\n- Adds `golang.org/x/oauth2` v0.38.0 (already in the module graph at v0.30.0 as an indirect dependency, so this is an upgrade).\n",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-12-04T10:33:51Z",
+      "mergedAt": null,
+      "additions": 1098,
+      "deletions": 328
+    },
+    {
       "id": "PR_kwDOL-xLQ88AAAABTlNgcQ",
       "title": "op-signer: retry KMS calls that exceed a per-attempt timeout",
       "author": "opkargig",
@@ -80,25 +92,13 @@
       "mergedAt": "2026-11-30T10:54:46Z",
       "additions": 517,
       "deletions": 24
-    },
-    {
-      "id": "PR_kwDOL-xLQ88AAAABTxL41g",
-      "title": "feat(proxyd): multicall health filter and multicall_timeout (default 2s)",
-      "author": "yashvardhan-kukreja",
-      "number": 838,
-      "body": "## Problem\r\n\r\nWith `routing_strategy = \"multicall\"` and `multicall_rpc_error_check = true`, a common answer to\r\n`eth_sendRawTransaction` is an RPC error (`already known`, `nonce too low`). In that case multicall\r\nwaits for every backend, so latency equals the slowest backend's. It also sends to backends that\r\n`IsHealthy()` already reports as unhealthy. In some situations, it's been that p99 sit at 30s while one of three backends was restarting: the other two answered \"already known\" in ~2ms.\r\n\r\n## Change\r\n\r\n- Multicall skips unhealthy backends, falling back to all of them if none are healthy.\r\n- New backend group option `multicall_timeout` (default `2s`, `\"0s\"` disables). Once it elapses,\r\n  an RPC error reply that has already arrived is returned instead of waiting for the rest. If none\r\n  has arrived, the first one to arrive is returned. Transport errors alone don't end the wait, and\r\n  backend calls are never cancelled.\r\n- New metrics: `proxyd_backend_group_multicall_timeouts_total`, `proxyd_backend_group_multicall_skipped_total`.\r\n\r\n**Behaviour change:** this applies to every multicall group by default. Set `multicall_timeout = \"0s\"`\r\nto keep the old behaviour.",
-      "repository": "ethereum-optimism/infra",
-      "createdAt": "2026-12-03T06:58:43Z",
-      "mergedAt": null,
-      "additions": 504,
-      "deletions": 3
     }
   ],
   "codeChanges": {
-    "additions": 1706,
-    "deletions": 349,
+    "additions": 2045,
+    "deletions": 386,
     "files": 57,
-    "commitCount": 52
+    "commitCount": 56
   },
   "completedItems": [
     {
@@ -108,6 +108,24 @@
       "body": "Bumps the circleci-utils orb to 1.0.34, which scopes the mise caches by branch (ethereum-optimism/circleci-utils#58). The first few pipelines after merge will install mise from scratch until `main` saves its cache.\n\n🤖 Generated with [Claud",
       "files": [
         ".circleci/continue_config.yml"
+      ]
+    },
+    {
+      "title": "fix(proxyd): treat a missing tx validation verdict as a middleware error",
+      "prNumber": 814,
+      "type": "bugfix",
+      "body": "## Summary\n\nproxyd sends each batch of transactions to the tx validation middleware and gets back an `unauthorized` map of tx hash to verdict. It only looked at the hashes that came back. A transaction the middleware returned no verdict for",
+      "files": [
+        "proxyd/CHANGELOG.md",
+        "proxyd/tx_validation_middleware.go",
+        "proxyd/tx_validation_middleware_test.go",
+        "proxyd/integration_tests/tx_filter_test.go",
+        "proxyd/metrics.go",
+        "proxyd/example.config.toml",
+        "proxyd/integration_tests/testdata/tx_validation_middleware.toml",
+        "proxyd/server.go",
+        "proxyd/tx_filter_modules.go",
+        "proxyd/tx_filter_modules_test.go"
       ]
     },
     {
@@ -327,8 +345,8 @@
     {
       "username": "falcorocks",
       "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
-      "totalScore": 630.6569543121775,
-      "prScore": 605.6569543121775,
+      "totalScore": 674.1577282087536,
+      "prScore": 649.1577282087536,
       "issueScore": 0,
       "reviewScore": 25,
       "commentScore": 0,
@@ -375,6 +393,16 @@
       "summary": null
     },
     {
+      "username": "joshklop",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/31332481?v=4",
+      "totalScore": 143.80329512325525,
+      "prScore": 66.46329512325525,
+      "issueScore": 0,
+      "reviewScore": 77,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
       "username": "raffaele-oplabs",
       "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
       "totalScore": 135,
@@ -385,22 +413,12 @@
       "summary": null
     },
     {
-      "username": "joshklop",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/31332481?v=4",
-      "totalScore": 134.30329512325525,
-      "prScore": 66.46329512325525,
-      "issueScore": 0,
-      "reviewScore": 67.5,
-      "commentScore": 0.33999999999999997,
-      "summary": null
-    },
-    {
       "username": "digorithm",
       "avatarUrl": "https://avatars.githubusercontent.com/u/3484025?u=ba44cbc19627007c99a16ee3741044560ce916c7&v=4",
-      "totalScore": 129.3199298289853,
+      "totalScore": 133.8199298289853,
       "prScore": 113.77992982898529,
       "issueScore": 0,
-      "reviewScore": 15,
+      "reviewScore": 19.5,
       "commentScore": 0.54,
       "summary": null
     },
@@ -415,6 +433,16 @@
       "summary": null
     },
     {
+      "username": "bitwiseguy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
+      "totalScore": 119.8016497214443,
+      "prScore": 59.8016497214443,
+      "issueScore": 0,
+      "reviewScore": 60,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "mds1",
       "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
       "totalScore": 113.06134445150076,
@@ -422,16 +450,6 @@
       "issueScore": 0,
       "reviewScore": 19,
       "commentScore": 0.2,
-      "summary": null
-    },
-    {
-      "username": "bitwiseguy",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
-      "totalScore": 111.3977738965761,
-      "prScore": 51.3977738965761,
-      "issueScore": 0,
-      "reviewScore": 60,
-      "commentScore": 0,
       "summary": null
     },
     {
@@ -555,6 +573,16 @@
       "summary": null
     },
     {
+      "username": "donoso-eth",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/30406536?u=e14c63f3bdcf5d7c693dda433a30fe11b8b74162&v=4",
+      "totalScore": 49.36144868553221,
+      "prScore": 44.36144868553221,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "opkargig",
       "avatarUrl": "https://avatars.githubusercontent.com/u/351258109?u=48c021be6a1234600161002dd523d30a3b25b099&v=4",
       "totalScore": 43.25850854035332,
@@ -615,16 +643,6 @@
       "summary": null
     },
     {
-      "username": "donoso-eth",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/30406536?u=e14c63f3bdcf5d7c693dda433a30fe11b8b74162&v=4",
-      "totalScore": 29.576747107964575,
-      "prScore": 24.576747107964575,
-      "issueScore": 0,
-      "reviewScore": 5,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
       "username": "hdcesario-op",
       "avatarUrl": "https://avatars.githubusercontent.com/u/253914476?u=28d1b8b0573730d6a3f984d74672ed9521531aa3&v=4",
       "totalScore": 25.5,
@@ -635,22 +653,22 @@
       "summary": null
     },
     {
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 19.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 19.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "cryptokvc",
       "avatarUrl": "https://avatars.githubusercontent.com/u/84129150?v=4",
       "totalScore": 16.67596809312855,
       "prScore": 16.67596809312855,
       "issueScore": 0,
       "reviewScore": 0,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "sjonpaulbrown",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
-      "totalScore": 14.5,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 14.5,
       "commentScore": 0,
       "summary": null
     },
@@ -675,12 +693,32 @@
       "summary": null
     },
     {
+      "username": "xiguahahaha",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/185205846?v=4",
+      "totalScore": 9.954955074527657,
+      "prScore": 7.954955074527657,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "0xOneTony",
       "avatarUrl": "https://avatars.githubusercontent.com/u/112496816?u=774dc2790ed3cdafdad8d496326cd5e7b20c3c66&v=4",
       "totalScore": 9.5,
       "prScore": 0,
       "issueScore": 0,
       "reviewScore": 9.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "piguagua",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/170219618?u=4f56b12c7afd92a2142be1cb164cb479d70c1f16&v=4",
+      "totalScore": 7.338026915173973,
+      "prScore": 7.338026915173973,
+      "issueScore": 0,
+      "reviewScore": 0,
       "commentScore": 0,
       "summary": null
     },
@@ -697,11 +735,11 @@
     {
       "username": "opgitgovernance",
       "avatarUrl": "https://avatars.githubusercontent.com/u/188376469?u=041d7b9060b2b1b5db7f8631b82745a46744bb7f&v=4",
-      "totalScore": 5.068306144334055,
+      "totalScore": 5.506306144334054,
       "prScore": 5.068306144334055,
       "issueScore": 0,
       "reviewScore": 0,
-      "commentScore": 0,
+      "commentScore": 0.43799999999999994,
       "summary": null
     },
     {
@@ -825,8 +863,8 @@
       "summary": null
     }
   ],
-  "newPRs": 22,
-  "mergedPRs": 18,
+  "newPRs": 23,
+  "mergedPRs": 19,
   "newIssues": 2,
   "closedIssues": 0,
   "activeContributors": 35
