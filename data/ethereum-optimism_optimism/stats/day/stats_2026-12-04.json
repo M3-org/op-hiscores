@@ -5,8 +5,32 @@
     "intervalType": "day"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-12-04 to 2026-12-05, ethereum-optimism/optimism had 2 new PRs (0 merged), 1 new issues, and 10 active contributors.",
+  "overview": "From 2026-12-04 to 2026-12-05, ethereum-optimism/optimism had 6 new PRs (4 merged), 3 new issues, and 22 active contributors.",
   "topIssues": [
+    {
+      "id": "I_kwDODjvEJM8AAAABMK8zzA",
+      "title": "Update all environments to be fully light node based",
+      "author": "jelias2",
+      "number": 22353,
+      "repository": "ethereum-optimism/optimism",
+      "body": "# Description\n* Prior to the interop hardfork all nodes should be lightnode based, following a supernode and a proxyd-cl",
+      "createdAt": "2026-08-10T15:33:05Z",
+      "closedAt": "2026-12-04T21:44:32Z",
+      "state": "CLOSED",
+      "commentCount": 1
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABkHzmAA",
+      "title": "fault-proof: ecrecover precompile oracle result depends on L1 state under EIP-8151 (considered for Hegotá)",
+      "author": "Mannan-Goyal",
+      "number": 24500,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Problem\n\nThe fault proof program accelerates `ecrecover` through the precompile oracle: the kona client hints `0x01 ‖ gas 3000 ‖ input` and reads the matching type-6 key. kona-host computes the answer with revm and takes no L1 state (`rust/kona/bin/host/src/eth/precompiles.rs:56-74`). `MIPS64.step` reads whatever `PreimageOracle.loadPrecompilePreimagePart` stored (`PreimageOracle.sol:402-472`). That function is `external` with no access check, `staticcall`s L1's precompile and overwrites any earlier stored answer, so anyone can reload a key at any time.\n\nWith today's 0x01 a reload stores the same 33 bytes. EIP-8151 (Draft, Considered for Inclusion for Hegotá, not scheduled) makes 0x01 return empty output when the recovered account holds code other than a 7702 delegation indicator. EIP-8298 `SETCODEFROM` (also Considered for Inclusion) lets an EOA adopt such code, and the adoption cannot be undone.\n\n**The bug**: with both on L1, anyone can make the stored answer for an L2 `ecrecover` call differ from kona-host's.\n\n- After the recovered account adopts code, a reload by any account replaces the 33-byte answer (`01` + the address left-padded to 32 bytes) with 1 byte (status 1, no output). `preimagePartOk` stays true and the honest side can't restore the address. If the code comes first, the first load already stores 1 byte.\n- The account doesn't have to be the attacker's: a tuple built from an account's public key alone recovers to that account.\n- The client reads the length prefix first (`rust/kona/crates/proof/preimage/src/oracle.rs:26-35`), so from one constructed pre-state at that read, the deployed MIPS64 returns two post-states: length prefix 33 with the host's answer, 1 after the reload. Cannon's Go VM gives the same pre-state hash and the same two post-states.\n- op-challenger doesn't repair it: `preimagePartOk(key, 0)` is true, so `FaultResponder.PerformAction` sends only the step; the upload it would send carries only the input and leaves 1 byte stored.\n\nNone of this can be exploited on today's L1: it needs a future L1 fork that ships EIP-8151 and, in practice, EIP-8298 (without it, an account with code and a known public key needs an address collision, about 2^80 work).\n\n## What the PoC shows\n\nAnvil fork of Ethereum mainnet at block 26,528,432 (Osaka rules), against OP Mainnet's deployed contracts: PreimageOracle `0x1E1d73536A081Ef2F355d29794547a9770Aeb1E0` (1.1.5), MIPS64 `0xaCc005DCd857B401e4732E6F7837135A22825cfA` (1.10.1) and SuperFaultDisputeGame 0.8.0 (game type 9):\n\n- Both sides follow op-challenger's move rule (reimplemented in the test from `solver.go`; op-challenger itself doesn't run). The attacker creates a game for a forged super root; the bisection ends on the read; the signer adopts code and the attacker reloads; its step against the honest leaf succeeds and the game resolves `DEFENDER_WINS`. With no Guardian action, a withdrawal committed to that root moves OP Mainnet's whole ETHLockbox balance (188,529.587 ETH) about 7 days after the game is created.\n- The suite's 12 tests also pass with `CHAIN=ink` and `CHAIN=unichain`, and their lockboxes (22,862.507 and 18,437.357 ETH) are emptied. Soneium isn't affected: its respected game type is the permissioned type 5.\n- Controls (the signer keeps only its 7702 indicator; today's 0x01): the oracle keeps 33 bytes, the attacker's step reverts `ValidStep()` and the game ends `CHALLENGER_WINS`.\n- The main test beats op-challenger's rule, not every honest strategy: an honest side that also posts the final state of a run with the 1-byte answer as a second execution root wins against that test's timing. An attacker that paces the game, reloading only after the honest side's clock against the split-depth claim has run out, beat all 4 honest timings tried; in those runs the withdrawal finalized 13.0 days or more after the game was created.\n- op-dispute-mon is expected to flag the game (from its source and its own `DefenderWonGame_Disagree` unit test; not run against this game).\n- In separate tests, a Guardian blacklist or retirement before finalization blocks the payout; a pause only delays it until the pause expires (7,884,000 s, about 91 days).\n\nSimulated: the EIP-8151 rule runs in a mock contract (Foundry can't replace 0x01; on 18 inputs the mock matches EELS and go-ethereum), code adoption is `vm.etch`, the VM state at the read is constructed, and intermediate claims are placeholders.\n\n## Fix directions\n\nBoth untested; either has to be live before L1 activates EIP-8151.\n\n1. **Oracle side:** a new PreimageOracle whose `loadPrecompilePreimagePart` answers `_precompile == 0x01` with a stateless secp256k1 recovery instead of calling L1's 0x01. The key and the program don't change, so the absolute prestate stays. The oracle isn't a proxy and MIPS64's `ORACLE` is `immutable` (`MIPS64.sol:73`), so this needs a new oracle and a new MIPS64; on each chain only the VM argument passed to `DisputeGameFactory.setImplementation` changes. The recovery should match revm byte for byte, including on malformed input, and should revert on too little gas rather than store a failure.\n2. **kona-client side:** stop accelerating `ecrecover` in kona-client and recover inside the VM. This needs a new absolute prestate, set through the same `setImplementation` arguments on each chain.\n\nNot enough on their own: a client-side fallback on empty output (the traces still split at the length-prefix read, 33 vs 1), and first-write-wins oracle storage (the account can adopt code before the L2 transaction exists, so every load stores 1 byte).\n\n## Reproduce\n\nOne git patch against `754543da0ed4c4d64707ec6f9f1671ca59653bfe` (paths and line numbers above are at that commit): https://gist.github.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e (about 1.6 MB, sha256 `72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb`). Needs Foundry v1.10.1 and an Ethereum mainnet archive RPC; the tests run on a local fork and send nothing to a real network.\n\n```\ngit init optimism && cd optimism\ngit remote add origin https://github.com/ethereum-optimism/optimism.git\ngit fetch --depth 1 origin 754543da0ed4c4d64707ec6f9f1671ca59653bfe && git checkout FETCH_HEAD\ncurl -L -o op8151-poc.patch 'https://gist.githubusercontent.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e/raw/9ba62ae07b4f515b012fa1d2d678e513377e29b0/op8151-poc.patch'\nshasum -a 256 op8151-poc.patch   # 72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb\ngit apply op8151-poc.patch && cd op8151-poc\nMAINNET_RPC=<archive RPC> ./run-poc.sh    # 12 tests, about a minute; CHAIN=ink or CHAIN=unichain for the other two\n```\n\n`OPTIMISM_DIR=<this checkout> MAINNET_RPC=<archive RPC> WORK=<scratch dir> offchain/run-offchain.sh` (also needs Rust 1.99.1, Go ≥ 1.26 and jq) checks kona-host's value, the Cannon Go VM step, op-challenger's `PerformAction` and the op-dispute-mon unit test.\n\n## References\n\n- bbjubjub on the EIP-8151 Ethereum Magicians thread: [#4](https://ethereum-magicians.org/t/27690/4) (15 Feb 2026) describes this mechanism against an earlier version of the EIP, used by a challenger against a correct proposal (\"the fault proof game executes the precompile on L1 and stores the result\"), and [#6](https://ethereum-magicians.org/t/27690/6) (19 Feb 2026) names the risk to L2 bridges.\n- [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151)'s Security Considerations warn about L2 fault proofs; the [first merged text](https://github.com/ethereum/EIPs/blob/d84e3da074/EIPS/eip-8151.md?plain=1#L137) (line 137) names both kinds of fix: \"removing such acceleration, or migrating to a pure recovery primitive\".\n- #19381 (precompile oracle gas for Glamsterdam).\n\nNew here: the overwrite (loading the key early doesn't protect it), the end-to-end run on deployed bytecode for three chains, and the two changes above that don't fix it.\n",
+      "createdAt": "2026-12-01T11:19:49Z",
+      "closedAt": "2026-12-04T18:38:36Z",
+      "state": "CLOSED",
+      "commentCount": 1
+    },
     {
       "id": "I_kwDODjvEJM8AAAABlJrGnA",
       "title": "StandardValidator does not assert initBonds > 0 for legacy permissioned dispute games",
@@ -15,57 +39,191 @@
       "repository": "ethereum-optimism/optimism",
       "body": "## Summary\n\n`OPContractsManagerStandardValidator` asserts `initBonds(gameType) > 0`\nfor permissionless games (CANNON / CANNON_KONA / SUPER_CANNON_KONA, error -160)\nand for ZK games (ZKDG-160), but the legacy permissioned path\n(`assertValidPermissionedDisputeGame`) never asserts `initBonds` at all.\nA chain that misconfigures a permissioned dispute game (PDDG) with a zero\ninitial bond would pass `validate()` silently, so a proposer could post a root\nclaim with no economic stake while the validator reports the configuration\nas standard.\n\n## Location\n\n- `packages/contracts-bedrock/src/L1/OPContractsManagerStandardValidator.sol`\n  - `assertValidPermissionlessDisputeGame`: initBonds asserted `> 0` at :634 (error -160)\n  - ZK path: same assertion at :1172 (ZKDG-160)\n  - `assertValidPermissionedDisputeGame`: asserts only challenger (-130) and\n    proposer (-140); no initBonds assertion anywhere in this path\n  - `StandardValidatorUtils.assertValidDisputeGame` does not touch initBonds either\n\n## Why it matters\n\n`initBond == 0` means a permissioned game's root claim requires no bond.\nThis does not directly endanger funds (dispute outcomes are still decided by\nproofs), but it contradicts the validator's job: to certify that a chain's\nconfiguration matches the standard. The sibling paths already treat a zero\nbond as non-standard, so the omission looks like a coverage gap rather than\nan intentional asymmetry — the review guide's list of known intentional\nasymmetries does not mention it.\n\nFor completeness: as of 2026-12-04, PERMISSIONED_CANNON is not registered on\nOP Mainnet, Ink, Soneium, or Unichain (checked on-chain), so this is a\nstandards-coverage gap in the validator, not a live misconfiguration.\n\n## Suggested fix\n\nOne `internalRequire` in `assertValidPermissionedDisputeGame`, mirroring the\nsibling paths — no new validator input is needed, since the factory is\nalready traversed and `initBonds` is an existing getter:\n\n```solidity\n// PDDG-160 (mirrors the permissionless -160 / ZK -160 assertions)\ninternalRequire(initBonds(gameType) > 0, \"PDDG-160\");\n```\n\n## Out of scope / checked and not reported\n\n- `SUPER_PERMISSIONED` games have no bond by design; not covered here.\n- `MigrationValidator` asserts initBonds equality on the migration path, but\n  that is a different path from the standard `validate()` and does not cover\n  this gap.\n- The `guardian()` values in OptimismPortal2 / SystemConfig / ETHLockbox are\n  pass-throughs to SuperchainConfig values already pinned by other assertions\n  (LOCKBOX-40, SYSCON-130); not a gap.\n\n## Environment\n\nFound in the Optimism monorepo (November 2026) and re-verified against the\ncurrent validator source on 2026-12-04 — `initBonds` still appears only at\n:634 and :1172, with no assertion in the permissioned path. An exhaustive\ncomparison of 150+ view/pure functions across the 11 contracts the validator\ntouches found no other unasserted value in this area.\n",
       "createdAt": "2026-12-04T08:33:08Z",
-      "closedAt": null,
-      "state": "OPEN",
+      "closedAt": "2026-12-04T21:29:55Z",
+      "state": "CLOSED",
+      "commentCount": 1
+    },
+    {
+      "id": "I_kwDODjvEJM7webFd",
+      "title": "Integrate ZK_DISPUTE_GAME dev feature flag into OPCM/OPD pipeline",
+      "author": "0xChin",
+      "number": 19432,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Summary\n\nThe `ZK_DISPUTE_GAME` dev feature flag has been registered across the stack (PR #19388), but is not yet used in the op-deployer pipeline.\n\n## Work needed\n\n- Use `ZKDisputeGameDevFlag` in `op-deployer/pkg/deployer/pipeline/` to conditionally deploy ZK dispute game contracts\n- Add OPCM integration for the ZK game type (implementation tracking, `_makeGameArgs()` encoding, `validGameTypes` inclusion)\n- Wire up any necessary CLI flags or intent configuration for the ZK game type\n\n## Context\n\nThis follows the same pattern as OPCM_V2 (`OPCMV2DevFlag` in `pipeline/opchain.go`) and L2CM (`L2CMDevFlag` in `pipeline/l2genesis.go`).",
+      "createdAt": "2026-03-06T14:27:15Z",
+      "closedAt": "2026-12-04T13:50:02Z",
+      "state": "CLOSED",
+      "commentCount": 0
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABI7DreA",
+      "title": "test(kona-proof-interop): cover deposit-only block re-execution",
+      "author": "Inphi",
+      "number": 21798,
+      "repository": "ethereum-optimism/optimism",
+      "body": "The `kona-interop` unit tests thoroughly cover detecting invalid executing messages and cyclic dependencies. Native Kona acceptance tests also exercise invalid-block replacement end to end. However, there is no focused test in `kona-proof-interop` that verifies what happens after `MessageGraph` reports an invalid block.\n\nAdd a unit test around `SuperchainConsolidator::consolidate` that constructs an invalid executing message and verifies that the affected optimistic block is re-executed using only deposit transactions. The test should confirm that the pending transition state is updated with the replacement block and output root, and that consolidation completes after excluding the replaced chain from further message validation.\n\nWe just need to mock an in-memory oracle and minimal trie fixture to do this. The test does not need to reproduce the full host or fault-proof environment; those remain covered by the acceptance tests.",
+      "createdAt": "2026-07-15T15:07:49Z",
+      "closedAt": "2026-12-04T14:01:19Z",
+      "state": "CLOSED",
       "commentCount": 0
     }
   ],
   "topPRs": [
     {
-      "id": "PR_kwDODjvEJM8AAAABUHCRgQ",
-      "title": "op-service: cover atomic writer rename failure cleanup",
-      "author": "piguagua",
-      "number": 24557,
-      "body": "**Description**\n\nExtend atomic writer tests to a failed rename over an existing non-empty directory, for compressed and uncompressed outputs. Verify Close reports the failure, removes its temporary file, and preserves the original destination contents. Production behavior is unchanged.\n\n**Tests**\n\n`mise exec -- go test ./op-service/ioutil -run TestAtomicWriter_RenameFailureCleansTemporaryFile -count=1`. \n\n**Additional context**\n\nThe test checks both .txt and .gz paths and asserts that the destination marker survives. It does not change production writer behavior.\n\n**Metadata**",
+      "id": "PR_kwDODjvEJM8AAAABTjC2ZQ",
+      "title": "contracts-bedrock,op-deployer: allow ZK_DISPUTE_GAME as the initial dispute game",
+      "author": "digorithm",
+      "number": 24524,
+      "body": "A chain cannot start with `ZK_DISPUTE_GAME`. OPCM `deploy()`, `DeployOPChain` and op-deployer each reject game type 10 at deployment. A ZK chain therefore deploys with `SUPER_PERMISSIONED`, and then needs an OPCM `upgrade()` from the proxy admin owner and a guardian `setRespectedGameType` call. With this PR the chain deploys with ZK respected from its first transaction.\n\n**Effect on operators**\n\n- `op-deployer prepare` / `prestate` / `continue` accept `respectedGameType = 10`. The chain gets `ZK_DISPUTE_GAME` as the respected game and `SUPER_PERMISSIONED` as the guardian fallback. This needs a super-root OPCM.\n- A ZK deployment requires one new deploy override, `zkGameChallengerBond`. The ZK absolute prestate is the selected prestate (`--dispute-absolute-prestate` or `faultGameAbsolutePrestate`).\n- An intent can hold only one permissionless initial game type (`CANNON_KONA`, `SUPER_CANNON_KONA` or `ZK_DISPUTE_GAME`). Permissioned chains can share the intent as before.\n- `op-deployer apply` still refuses type 10, as it does for the other permissionless games.\n- An OPCM deployed before this change still rejects ZK at deployment. `prepare` then fails in its dry-run with `OPContractsManagerV2_InvalidGameConfigs`.\n\n**Reasons that the diff does not show**\n\n- The two ZK durations are constants in op-deployer, not overrides. `continue` runs `StandardValidator` before it broadcasts, and the validator accepts only 4 days and 3 days. A different value could pass `prepare` and then never deploy. `DeployOPChain.s.sol` keeps both as inputs.\n- `continue` compares the live challenger bond with the prepared one itself. The validator pins every other ZK game argument but accepts any non-zero bond.\n- Kona and ZK chains cannot share an intent because `prestate` commits one selected hash to every chain that needs one, and a Kona prestate is not a ZK verification key. The validator would accept that hash, because it compares against the same value.\n- `zkGameChallengerBond` is read from the deploy overrides by `ResolveZKChallengerBond`, for game type 10 only, not from `ChainProofParams`. Additional dispute games embed that struct and take their bond from `zkDisputeGame.challengerBond`, so the key stays unknown there and the intent reader rejects it.\n- OPCM also rejects the placeholder anchor for an initial ZK game, as it does for the other permissionless games: no honest proof can start from an anchor that matches no state.\n- `Types.DeployOPChainInput` and the Go `opcm.DeployOPChainInput` are ABI-encoded by position, so the contracts and op-deployer change together.\n- Only a devstack fixture that both adds and respects ZK, and no other game type, moves to the initial deployment. An initial deployment registers the respected game and its fallback only, so fixtures that add ZK beside another respected game, and the `WithZK` path through `migrate()`, keep `upgrade()` and their 7 day challenge duration.\n\n**For the reviewer**\n\n- Not run locally: the ZK acceptance tests (`op-acceptance-tests/tests/proofs/zk`), the unfiltered forge suite, and `just test-upgrade`. CI is the first run of these. The devstack change was checked only by building the ZK world through prepare/continue and reading game type 10 from the portal, before the second commit narrowed the fixture predicate.\n- Review agents run: `go-code-reviewer`, `security-reviewer` and a general diff review. `go-code-reviewer` found that duration overrides could never pass `continue`; they are removed. `security-reviewer` found the unverified bond and the shared Kona/ZK prestate; the second commit closes both.\n- `standard-validator-reviewer` was not run. The diff does not change the validator or a contract it walks.\n\nCloses https://github.com/ethereum-optimism/optimism/issues/19432\n",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-04T10:12:45Z",
-      "mergedAt": null,
-      "additions": 23,
-      "deletions": 0
+      "createdAt": "2026-12-02T12:52:35Z",
+      "mergedAt": "2026-12-04T13:50:00Z",
+      "additions": 667,
+      "deletions": 119
     },
     {
-      "id": "PR_kwDODjvEJM8AAAABUFvE3w",
-      "title": "OPContractsManagerStandardValidator: assert initBonds > 0 for legacy permissioned dispute games",
-      "author": "xiguahahaha",
-      "number": 24556,
-      "body": "## Summary\n\nFixes #24555.\n\n`assertValidPermissionedDisputeGame` asserts the challenger (-130) and proposer (-140) for legacy permissioned dispute games, but never asserts `initBonds > 0` — unlike the permissionless path (-160) and the ZK path (ZKDG-160), which both treat a zero initial bond as non-standard. A chain that misconfigured a permissioned game with a zero bond would pass `validate()` silently.\n\nThis PR adds the missing assertion to the legacy permissioned path, mirroring the permissionless one (same getter, same `-160` suffix under the path's own error prefix). No new validator input is needed: the factory is already traversed and `initBonds` is an existing getter.\n\nNotes:\n- `SUPER_PERMISSIONED` games have no bond by design and are untouched (that path returns earlier).\n- As of 2026-12-04, PERMISSIONED_CANNON is not registered on OP Mainnet, Ink, Soneium, or Unichain (checked on-chain), so this closes a standards-coverage gap rather than fixing a live misconfiguration.\n",
+      "id": "PR_kwDODjvEJM8AAAABUJCshQ",
+      "title": "kona-proof-interop: test deposit-only re-execution in consolidation",
+      "author": "digorithm",
+      "number": 24560,
+      "body": "`SuperchainConsolidator::consolidate` had no unit test for the path after `MessageGraph` reports an invalid block. Only the acceptance tests covered it, and they need a devnet.\n\nThis adds one test that runs `consolidate` over an in-memory oracle with three chains. The optimistic block of the second chain holds an executing message with a wrong hash. The third chain executes a message from that block, so it becomes invalid when the block is replaced. The test checks that the pre-state takes the hash and output root of a deposit-only block for both chains, which the test builds with a second `StatelessL2Builder` run, and that `consolidate` returns `Ok`. The oracle does not hold the header of the replacement block, so that result needs the later rounds to skip the replaced chains.\n\nThe mock oracle and trie helpers move from `provider::tests` to a `cfg(test)` `test_util` module, so both test modules use them. No production code changes, and no effect on users.\n\nReview agents: `rust-code-reviewer` ran with no blocking findings. `interop-reviewer` did not run; its scope excludes test-only changes.\n\nCloses https://github.com/ethereum-optimism/optimism/issues/21798\n",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-04T08:35:33Z",
-      "mergedAt": null,
-      "additions": 6,
-      "deletions": 0
+      "createdAt": "2026-12-04T12:41:23Z",
+      "mergedAt": "2026-12-04T14:01:17Z",
+      "additions": 348,
+      "deletions": 87
     },
     {
-      "id": "PR_kwDODjvEJM8AAAABPPSotA",
-      "title": "ci: bump rust nightly pin to nightly-2026-11-14",
-      "author": "opgitgovernance",
-      "number": 24164,
-      "body": "Automated weekly bump of the pinned nightly Rust toolchain from `nightly-2026-10-31` to `nightly-2026-11-14`. CI on this PR will validate the new toolchain compiles cleanly.",
+      "id": "PR_kwDODjvEJM8AAAABTd8h5A",
+      "title": "op-reth!: check pooled interop txs against the next block's timestamp",
+      "author": "karlfloersch",
+      "number": 24516,
+      "body": "The txpool asks the interop filter whether a tx's executing messages are valid in a block at a given timestamp. It passed the newest block's timestamp, but a pooled tx can only land in a later block. The filter requires a message to be initiated strictly before the block that includes it, so a relay whose initiating message has the same timestamp as the newest block was rejected as `conflicting_data`, although the next block can include it. With chains producing blocks on the same 2-second schedule this happens often. It shows up mostly on nodes that receive relays by gossip just before they import the next block, and each rejection fires the alert for invalid interop txs reaching the pool.\n\nAdmission and revalidation now check against the newest block's timestamp plus one, the earliest timestamp the next block can have. Each tx's deadline counts from that same timestamp, so it never ends later than the filter's guarantee.\n\nThe check stays at least as strict as the rule applied to the block that includes the tx: the estimate never exceeds that block's timestamp, and the payload builder still rejects a tx at or after its deadline using the real block timestamp. A wall-clock estimate was rejected because a sequencer's blocks can lag real time, and an estimate later than the including block would admit a message that block cannot include.\n\nBecause the sweep now uses the same timestamp, it evicts a tx whose deadline is the newest block's timestamp plus one one block earlier. No later block can include such a tx anyway.\n\nBREAKING CHANGE: `OpTransactionValidator::is_valid_cross_tx` takes the inclusion timestamp to check the tx against. Callers pass the timestamp of the block they intend to include the tx in, or the newest block's timestamp plus one for a pool check.\n\n#24505 and #24491 also change the txpool's interop code, so whichever lands second needs a rebase.\n\nReviews: I could not run the repo's `rust-code-reviewer` and `interop-reviewer` agents in this session. I applied their guides (`docs/ai/rust-dev.md`, `docs/ai/interop-review.md`) by hand. The change is on the sequencer-policy path, which may accept less than the specification, and it narrows a rejection without accepting anything the filter's rule rejects at the real inclusion time. `cargo test -p reth-optimism-txpool` passes, and three of the four new tests fail without the fix. `cargo clippy -p reth-optimism-txpool --all-features --all-targets -- -D warnings` and `just fmt-check` are clean.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-11-15T00:02:16Z",
+      "createdAt": "2026-12-02T06:52:54Z",
+      "mergedAt": "2026-12-04T22:22:39Z",
+      "additions": 260,
+      "deletions": 12
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABUIKRtQ",
+      "title": "op-service: keep receipt fetch locks registered while callers wait",
+      "author": "PeaStew",
+      "number": 24559,
+      "body": "Keeps receipt fetches for the same block serialized through transient RPC errors, including when callers are already waiting. The last caller releases the lock entry. The receipt-source race suite and focused transaction manager, derivation and engine tests passed.\n\nCloses https://github.com/ethereum-optimism/optimism/issues/24558\n\nCodex assisted with the patch and regression test.\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-04T11:36:22Z",
       "mergedAt": null,
-      "additions": 1,
-      "deletions": 1
+      "additions": 52,
+      "deletions": 17
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABUKIQhw",
+      "title": "op-acceptance-tests: run the ZK proposer test on the upgrade path too",
+      "author": "digorithm",
+      "number": 24561,
+      "body": "#24524 moved the non-interop ZK fixture to a chain that is deployed with ZK. After that, no acceptance test ran the ZK proposer against a game that an OPCM `upgrade()` installed and the guardian then made respected. That is how an existing chain gets ZK.\n\n`TestNonInteropZKProposerCreatesValidProposal` now runs as two subtests, `initial` and `upgrade`. The challenger test stays on the initial path only, because `honest_challenger_test.go` already covers the challenger on a game that `upgrade()` installed.\n\n**For the reviewer**\n\n- Not run locally: the acceptance tests need the Rust binaries. CI is the first run of the new subtest.\n- Checked locally on the upgrade path, with a throwaway test: the chain deploys with respected game type 5, and after `upgrade()` and the guardian call it reports 10 with `gameImpls(10)` set.\n- Cost: one more world build in the ZK acceptance package.\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-04T13:54:41Z",
+      "mergedAt": null,
+      "additions": 33,
+      "deletions": 14
     }
   ],
   "codeChanges": {
-    "additions": 0,
-    "deletions": 0,
-    "files": 0,
-    "commitCount": 7
+    "additions": 1297,
+    "deletions": 232,
+    "files": 43,
+    "commitCount": 27
   },
-  "completedItems": [],
+  "completedItems": [
+    {
+      "title": "contracts-bedrock,op-deployer: allow ZK_DISPUTE_GAME as the initial dispute game",
+      "prNumber": 24524,
+      "type": "other",
+      "body": "A chain cannot start with `ZK_DISPUTE_GAME`. OPCM `deploy()`, `DeployOPChain` and op-deployer each reject game type 10 at deployment. A ZK chain therefore deploys with `SUPER_PERMISSIONED`, and then needs an OPCM `upgrade()` from the proxy ",
+      "files": [
+        "docs/ai/devfeatures.md",
+        "op-deployer/pkg/deployer/continue_test.go",
+        "op-deployer/pkg/deployer/continue_verify.go",
+        "op-deployer/pkg/deployer/continue_verify_test.go",
+        "op-deployer/pkg/deployer/integration_test/cli/pcd_fixture.go",
+        "op-deployer/pkg/deployer/integration_test/cli/pcd_journey_test.go",
+        "op-deployer/pkg/deployer/integration_test/cli/pcd_probe.go",
+        "op-deployer/pkg/deployer/integration_test/continue_test.go",
+        "op-deployer/pkg/deployer/opcm/opchain.go",
+        "op-deployer/pkg/deployer/pipeline/opchain.go",
+        "op-deployer/pkg/deployer/pipeline/opchain_test.go",
+        "op-deployer/pkg/deployer/prepare.go",
+        "op-deployer/pkg/deployer/prepare_test.go",
+        "op-deployer/pkg/deployer/prestate.go",
+        "op-deployer/pkg/deployer/prestate_test.go",
+        "op-deployer/pkg/deployer/standard/standard.go",
+        "op-devstack/sysgo/add_game_type.go",
+        "op-devstack/sysgo/singlechain_runtime.go",
+        "packages/contracts-bedrock/scripts/deploy/DeployOPChain.s.sol",
+        "packages/contracts-bedrock/scripts/libraries/Types.sol",
+        "packages/contracts-bedrock/snapshots/semver-lock.json",
+        "packages/contracts-bedrock/src/L1/opcm/OPContractsManagerV2.sol",
+        "packages/contracts-bedrock/test/L1/opcm/OPContractsManagerV2.t.sol",
+        "packages/contracts-bedrock/test/opcm/DeployOPChain.t.sol",
+        "op-acceptance-tests/tests/proofs/zk/non_interop_test.go",
+        "op-devstack/presets/option_validation.go",
+        "op-devstack/presets/options.go",
+        "op-devstack/presets/options_test.go",
+        "op-devstack/sysgo/preset_config.go"
+      ]
+    },
+    {
+      "title": "op-reth!: check pooled interop txs against the next block's timestamp",
+      "prNumber": 24516,
+      "type": "other",
+      "body": "The txpool asks the interop filter whether a tx's executing messages are valid in a block at a given timestamp. It passed the newest block's timestamp, but a pooled tx can only land in a later block. The filter requires a message to be init",
+      "files": [
+        "rust/Cargo.lock",
+        "rust/op-reth/crates/txpool/Cargo.toml",
+        "rust/op-reth/crates/txpool/src/interop.rs",
+        "rust/op-reth/crates/txpool/src/maintain.rs",
+        "rust/op-reth/crates/txpool/src/maintain/tests.rs",
+        "rust/op-reth/crates/txpool/src/validator.rs"
+      ]
+    },
+    {
+      "title": "op-conductor: report unhealthy until the first health check result",
+      "prNumber": 24552,
+      "type": "other",
+      "body": "`conductor_sequencerHealthy` currently reports `true` during startup before the health monitor has checked the sequencer. A caller can use that response to hand leadership to a peer that isn’t ready to sequence. The RPC now reports `false` ",
+      "files": [
+        "op-conductor/conductor/service.go",
+        "op-conductor/conductor/service_test.go",
+        "op-conductor/rpc/api.go",
+        "op-devstack/sysgo/singlechain_variants.go"
+      ]
+    },
+    {
+      "title": "kona-proof-interop: test deposit-only re-execution in consolidation",
+      "prNumber": 24560,
+      "type": "tests",
+      "body": "`SuperchainConsolidator::consolidate` had no unit test for the path after `MessageGraph` reports an invalid block. Only the acceptance tests covered it, and they need a devnet.\n\nThis adds one test that runs `consolidate` over an in-memory o",
+      "files": [
+        "rust/kona/crates/proof/proof-interop/src/consolidation.rs",
+        "rust/kona/crates/proof/proof-interop/src/lib.rs",
+        "rust/kona/crates/proof/proof-interop/src/provider.rs",
+        "rust/kona/crates/proof/proof-interop/src/test_util.rs"
+      ]
+    }
+  ],
   "topContributors": [
+    {
+      "username": "Wazabie",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
+      "totalScore": 54.87959386698131,
+      "prScore": 39.539593866981306,
+      "issueScore": 0,
+      "reviewScore": 15,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
     {
       "username": "falcorocks",
       "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
@@ -77,11 +235,81 @@
       "summary": null
     },
     {
+      "username": "raffaele-oplabs",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
+      "totalScore": 30,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 30,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 28.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 28,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "claude",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/1236702?v=4",
+      "totalScore": 27.766949357461534,
+      "prScore": 27.766949357461534,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "wwared",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
+      "totalScore": 24.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 24.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "donoso-eth",
       "avatarUrl": "https://avatars.githubusercontent.com/u/30406536?u=e14c63f3bdcf5d7c693dda433a30fe11b8b74162&v=4",
       "totalScore": 19.78470157756764,
       "prScore": 19.78470157756764,
       "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 11.959437870328182,
+      "prScore": 11.959437870328182,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "jelias2",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/19310318?u=5379d59e88f8cb95ef750ee49504db394d84ad5a&v=4",
+      "totalScore": 11.7,
+      "prScore": 0,
+      "issueScore": 2,
+      "reviewScore": 9.5,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "PeaStew",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/34198053?u=c1178a388c47df85d6a5c6915905b12e2b5606c5&v=4",
+      "totalScore": 11.40349524204936,
+      "prScore": 9.40349524204936,
+      "issueScore": 2,
       "reviewScore": 0,
       "commentScore": 0,
       "summary": null
@@ -107,12 +335,62 @@
       "summary": null
     },
     {
+      "username": "nonsense",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/50459?u=5dec4acc1aaa51471b718aa578918f3f0970282c&v=4",
+      "totalScore": 9,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "geoknee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
+      "totalScore": 9,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "piguagua",
       "avatarUrl": "https://avatars.githubusercontent.com/u/170219618?u=4f56b12c7afd92a2142be1cb164cb479d70c1f16&v=4",
       "totalScore": 7.338026915173973,
       "prScore": 7.338026915173973,
       "issueScore": 0,
       "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "yashvardhan-kukreja",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "bitwiseguy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "hdcesario-op",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/253914476?u=28d1b8b0573730d6a3f984d74672ed9521531aa3&v=4",
+      "totalScore": 4.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 4.5,
       "commentScore": 0,
       "summary": null
     },
@@ -137,9 +415,9 @@
       "summary": null
     }
   ],
-  "newPRs": 2,
-  "mergedPRs": 0,
-  "newIssues": 1,
-  "closedIssues": 0,
-  "activeContributors": 10
+  "newPRs": 6,
+  "mergedPRs": 4,
+  "newIssues": 3,
+  "closedIssues": 5,
+  "activeContributors": 22
 }
