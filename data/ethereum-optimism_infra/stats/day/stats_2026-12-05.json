@@ -5,20 +5,94 @@
     "intervalType": "day"
   },
   "repository": "ethereum-optimism/infra",
-  "overview": "From 2026-12-05 to 2026-12-06, ethereum-optimism/infra had 0 new PRs (0 merged), 0 new issues, and 0 active contributors.",
+  "overview": "From 2026-12-05 to 2026-12-06, ethereum-optimism/infra had 1 new PRs (0 merged), 0 new issues, and 2 active contributors.",
   "topIssues": [],
-  "topPRs": [],
+  "topPRs": [
+    {
+      "id": "PR_kwDOL-xLQ88AAAABUdCQvQ",
+      "title": "security: Update dependency minimatch to v11.0.10 [SECURITY]",
+      "author": "nove-renovate",
+      "number": 849,
+      "body": "This PR contains the following updates:\n\n| Package | Change | [Age](https://docs.renovatebot.com/merge-confidence/) | [Confidence](https://docs.renovatebot.com/merge-confidence/) |\n|---|---|---|---|\n| [minimatch](https://redirect.github.com/isaacs/minimatch) | [`11.0.9` → `11.0.10`](https://renovatebot.com/diffs/npm/minimatch/11.0.9/11.0.10) | ![age](https://developer.mend.io/api/mc/badges/age/npm/minimatch/11.0.10?slim=true) | ![confidence](https://developer.mend.io/api/mc/badges/confidence/npm/minimatch/11.0.9/11.0.10?slim=true) |\n\n---\n\n### minimatch: Proto Key Bypasses Cache-Key Weighting in minimatch's Shared Matcher Cache\n[CVE-2026-141514](https://nvd.nist.gov/vuln/detail/CVE-2026-141514) / [GHSA-3924-r96c-gp9w](https://redirect.github.com/advisories/GHSA-3924-r96c-gp9w)\n\n<details>\n<summary>More information</summary>\n\n#### Details\n##### Summary\n\nminimatch's module-global matcher cache can be poisoned by a `__proto__` key in the `options` object passed to `minimatch()`. `optionsKey()` scores that key the same as no options at all, while `copyOptions()`'s bare `for...in` loop re-parents its copy onto the attacker's prototype instead of copying it as an own property — one caller doing this is enough to flip the cached matcher's case-sensitivity for every later, unrelated caller matching the same pattern string.\n\n##### Details\n\n`src/index.ts:229-234`, `optionsKey()` has no `case '__proto__'`, so it falls through to `default` and contributes weight `0`:\n\n```ts\nconst optionsKey = (o: MinimatchOptions): number | string => {\n  for (const k in o) {\n    switch (k) {\n      // ... no 'case \"__proto__\":' branch ...\n      default:\n        n += (booleanWeights.get(k) ?? 0) * tri(v)\n```\n\n`src/index.ts:291-296`, `copyOptions()` copies with a plain assignment, not `Object.defineProperty`, so `__proto__` runs through the real setter instead of landing as an own key:\n\n```ts\nconst copyOptions = (o?: MinimatchOptions) => {\n  const copy: Record<string, unknown> = {}\n  for (const k in o) copy[k] = (o as Record<string, unknown>)[k]\n  return copy as MinimatchOptions\n}\n```\n\n`cachedMinimatch()` (`src/index.ts:298-323`) then stores the `Minimatch` built from the poisoned `copyOptions(options)` under the key `optionsKey(options)` returns — the same key a later, option-less call will look up. Neither function has the one missing check that matters here: special-case `__proto__` before it reaches assignment.\n\n##### Proof of concept\n\n```js\nimport { minimatch } from 'minimatch'\n\nconst smuggled = JSON.parse('{\"__proto__\":{\"nocase\":true}}')\n// attacker's own call — nocase takes effect for them\nconst r1 = minimatch(file, patternLower, smuggled)\n...\n```\n\nThen, with no knowledge of the call above, a second, fully-trusted caller matches the same pattern with zero options:\n\n```js\n// SEPARATE caller, SAME pattern string, DEFAULT options\nconst r2 = minimatch(file, patternLower)\n```\n\n##### Result\n\n```\nminimatch(\"FOO-....TXT\", \"foo-....txt\", smuggled) = true\nminimatch(\"FOO-....TXT\", \"foo-....txt\")  [no options]  = true  (expected false)\nminimatch(<untouched UPPER>, <untouched lower pattern>) [no options] = false  (expected false)\ncache-poisoned: true\nglobal Object.prototype polluted: NO\n```\n\n`r2 = true` is the proof: a second, independent call with no options at all gets back the attacker's poisoned matcher. The untouched-pattern control stays `false`, and `Object.prototype` itself is never touched — this is cache poisoning, not classic global prototype pollution.\n\n##### Impact\n\nAny process that relies on the default, process-global `minimatch()` cache to evaluate security-relevant patterns (allow/deny lists, package-name filters) loses the integrity of that decision the moment one code path builds `options` from untrusted JSON — README.md's own stated default, \"compared case sensitively, unless `nocase:true` is set,\" breaks for a bystander caller. This is not remote code execution and not data disclosure — it's a single boolean match-outcome flip, scoped to the shared cache, that persists until the entry is evicted.\n\n##### Suggested Fix\n\n```ts\n// copyOptions(): never let __proto__ become the copy's own prototype\nconst copyOptions = (o?: MinimatchOptions) => {\n  const copy = Object.create(null) as Record<string, unknown>\n  for (const k in o) if (k !== '__proto__') copy[k] = (o as Record<string, unknown>)[k]\n  return copy as MinimatchOptions\n}\n```\n\n#### Severity\n- CVSS Score: 3.7 / 10 (Low)\n- Vector String: `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:L/A:N`\n\n#### References\n- [https://github.com/isaacs/minimatch/security/advisories/GHSA-3924-r96c-gp9w](https://redirect.github.com/isaacs/minimatch/security/advisories/GHSA-3924-r96c-gp9w)\n- [https://nvd.nist.gov/vuln/detail/CVE-2026-141514](https://nvd.nist.gov/vuln/detail/CVE-2026-141514)\n- [https://github.com/isaacs/minimatch/commit/1c1198638b1df8fa0d688b55380bbfbe59fee908](https://redirect.github.com/isaacs/minimatch/commit/1c1198638b1df8fa0d688b55380bbfbe59fee908)\n- [https://github.com/isaacs/minimatch](https://redirect.github.com/isaacs/minimatch)\n\nThis data is provided by [OSV](https://osv.dev/vulnerability/GHSA-3924-r96c-gp9w) and the [GitHub Advisory Database](https://redirect.github.com/github/advisory-database) ([CC-BY 4.0](https://redirect.github.com/github/advisory-database/blob/main/LICENSE.md)).\n</details>\n\n---\n\n### Release Notes\n\n<details>\n<summary>isaacs/minimatch (minimatch)</summary>\n\n### [`v11.0.10`](https://redirect.github.com/isaacs/minimatch/compare/v11.0.9...v11.0.10)\n\n[Compare Source](https://redirect.github.com/isaacs/minimatch/compare/v11.0.9...v11.0.10)\n\n</details>\n\n---\n\n### Configuration\n\n📅 **Schedule**: (UTC)\n\n- Branch creation\n  - At any time (no schedule defined)\n- Automerge\n  - At any time (no schedule defined)\n\n🚦 **Automerge**: Enabled.\n\n♻ **Rebasing**: Whenever PR is behind base branch, or you tick the rebase/retry checkbox.\n\n🔕 **Ignore**: Close this PR and you won't be reminded about this update again.\n\n---\n\n - [ ] <!-- rebase-check -->If you want to rebase/retry this PR, check this box\n\n---\n\nThis PR has been generated by [Mend Renovate](https://redirect.github.com/renovatebot/renovate).\n<!--renovate-debug:eyJjcmVhdGVkSW5WZXIiOiI0My4yODguMCIsInVwZGF0ZWRJblZlciI6IjQzLjI4OC4wIiwidGFyZ2V0QnJhbmNoIjoibWFpbiIsImxhYmVscyI6WyJyZW5vdmF0ZS1jdmUiLCJzZWN1cml0eSJdfQ==-->\n",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-12-05T20:46:20Z",
+      "mergedAt": null,
+      "additions": 13,
+      "deletions": 5
+    }
+  ],
   "codeChanges": {
     "additions": 0,
     "deletions": 0,
     "files": 0,
-    "commitCount": 0
+    "commitCount": 1
   },
   "completedItems": [],
-  "topContributors": [],
-  "newPRs": 0,
+  "topContributors": [
+    {
+      "username": "nove-renovate",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 16.944438979166442,
+      "prScore": 16.944438979166442,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 9.600842909197556,
+      "prScore": 9.600842909197556,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "tuantqse90",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/53461362?u=49dde14505e237db24cda2e46ff1d16d5d9f07a7&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "swiftnodes",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/275502250?u=67d8a6266dfbc7500bbf26931126f3d3b620d193&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "JulienKervarrec",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/114134889?v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "DamianFigiel",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/68967763?u=6078a283b999cfb58ed7fafe94c2cb28b5ec88cc&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    }
+  ],
+  "newPRs": 1,
   "mergedPRs": 0,
   "newIssues": 0,
   "closedIssues": 0,
-  "activeContributors": 0
+  "activeContributors": 2
 }
