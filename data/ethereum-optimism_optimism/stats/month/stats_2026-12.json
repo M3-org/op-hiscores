@@ -5,7 +5,7 @@
     "intervalType": "month"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-12-01 to 2027-01-01, ethereum-optimism/optimism had 63 new PRs (59 merged), 8 new issues, and 65 active contributors.",
+  "overview": "From 2026-12-01 to 2027-01-01, ethereum-optimism/optimism had 78 new PRs (71 merged), 14 new issues, and 70 active contributors.",
   "topIssues": [
     {
       "id": "I_kwDODjvEJM8AAAABWGuwLA",
@@ -17,6 +17,18 @@
       "createdAt": "2026-10-09T12:53:48Z",
       "closedAt": "2026-12-01T10:25:06Z",
       "state": "CLOSED",
+      "commentCount": 2
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABkHzmAA",
+      "title": "fault-proof: ecrecover precompile oracle result depends on L1 state under EIP-8151 (considered for Hegotá)",
+      "author": "Mannan-Goyal",
+      "number": 24500,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Problem\n\nThe fault proof program accelerates `ecrecover` through the precompile oracle: the kona client hints `0x01 ‖ gas 3000 ‖ input` and reads the matching type-6 key. kona-host computes the answer with revm and takes no L1 state (`rust/kona/bin/host/src/eth/precompiles.rs:56-74`). `MIPS64.step` reads whatever `PreimageOracle.loadPrecompilePreimagePart` stored (`PreimageOracle.sol:402-472`). That function is `external` with no access check, `staticcall`s L1's precompile and overwrites any earlier stored answer, so anyone can reload a key at any time.\n\nWith today's 0x01 a reload stores the same 33 bytes. EIP-8151 (Draft, Considered for Inclusion for Hegotá, not scheduled) makes 0x01 return empty output when the recovered account holds code other than a 7702 delegation indicator. EIP-8298 `SETCODEFROM` (also Considered for Inclusion) lets an EOA adopt such code, and the adoption cannot be undone.\n\n**The bug**: with both on L1, anyone can make the stored answer for an L2 `ecrecover` call differ from kona-host's.\n\n- After the recovered account adopts code, a reload by any account replaces the 33-byte answer (`01` + the address left-padded to 32 bytes) with 1 byte (status 1, no output). `preimagePartOk` stays true and the honest side can't restore the address. If the code comes first, the first load already stores 1 byte.\n- The account doesn't have to be the attacker's: a tuple built from an account's public key alone recovers to that account.\n- The client reads the length prefix first (`rust/kona/crates/proof/preimage/src/oracle.rs:26-35`), so from one constructed pre-state at that read, the deployed MIPS64 returns two post-states: length prefix 33 with the host's answer, 1 after the reload. Cannon's Go VM gives the same pre-state hash and the same two post-states.\n- op-challenger doesn't repair it: `preimagePartOk(key, 0)` is true, so `FaultResponder.PerformAction` sends only the step; the upload it would send carries only the input and leaves 1 byte stored.\n\nNone of this can be exploited on today's L1: it needs a future L1 fork that ships EIP-8151 and, in practice, EIP-8298 (without it, an account with code and a known public key needs an address collision, about 2^80 work).\n\n## What the PoC shows\n\nAnvil fork of Ethereum mainnet at block 26,528,432 (Osaka rules), against OP Mainnet's deployed contracts: PreimageOracle `0x1E1d73536A081Ef2F355d29794547a9770Aeb1E0` (1.1.5), MIPS64 `0xaCc005DCd857B401e4732E6F7837135A22825cfA` (1.10.1) and SuperFaultDisputeGame 0.8.0 (game type 9):\n\n- Both sides follow op-challenger's move rule (reimplemented in the test from `solver.go`; op-challenger itself doesn't run). The attacker creates a game for a forged super root; the bisection ends on the read; the signer adopts code and the attacker reloads; its step against the honest leaf succeeds and the game resolves `DEFENDER_WINS`. With no Guardian action, a withdrawal committed to that root moves OP Mainnet's whole ETHLockbox balance (188,529.587 ETH) about 7 days after the game is created.\n- The suite's 12 tests also pass with `CHAIN=ink` and `CHAIN=unichain`, and their lockboxes (22,862.507 and 18,437.357 ETH) are emptied. Soneium isn't affected: its respected game type is the permissioned type 5.\n- Controls (the signer keeps only its 7702 indicator; today's 0x01): the oracle keeps 33 bytes, the attacker's step reverts `ValidStep()` and the game ends `CHALLENGER_WINS`.\n- The main test beats op-challenger's rule, not every honest strategy: an honest side that also posts the final state of a run with the 1-byte answer as a second execution root wins against that test's timing. An attacker that paces the game, reloading only after the honest side's clock against the split-depth claim has run out, beat all 4 honest timings tried; in those runs the withdrawal finalized 13.0 days or more after the game was created.\n- op-dispute-mon is expected to flag the game (from its source and its own `DefenderWonGame_Disagree` unit test; not run against this game).\n- In separate tests, a Guardian blacklist or retirement before finalization blocks the payout; a pause only delays it until the pause expires (7,884,000 s, about 91 days).\n\nSimulated: the EIP-8151 rule runs in a mock contract (Foundry can't replace 0x01; on 18 inputs the mock matches EELS and go-ethereum), code adoption is `vm.etch`, the VM state at the read is constructed, and intermediate claims are placeholders.\n\n## Fix directions\n\nBoth untested; either has to be live before L1 activates EIP-8151.\n\n1. **Oracle side:** a new PreimageOracle whose `loadPrecompilePreimagePart` answers `_precompile == 0x01` with a stateless secp256k1 recovery instead of calling L1's 0x01. The key and the program don't change, so the absolute prestate stays. The oracle isn't a proxy and MIPS64's `ORACLE` is `immutable` (`MIPS64.sol:73`), so this needs a new oracle and a new MIPS64; on each chain only the VM argument passed to `DisputeGameFactory.setImplementation` changes. The recovery should match revm byte for byte, including on malformed input, and should revert on too little gas rather than store a failure.\n2. **kona-client side:** stop accelerating `ecrecover` in kona-client and recover inside the VM. This needs a new absolute prestate, set through the same `setImplementation` arguments on each chain.\n\nNot enough on their own: a client-side fallback on empty output (the traces still split at the length-prefix read, 33 vs 1), and first-write-wins oracle storage (the account can adopt code before the L2 transaction exists, so every load stores 1 byte).\n\n## Reproduce\n\nOne git patch against `754543da0ed4c4d64707ec6f9f1671ca59653bfe` (paths and line numbers above are at that commit): https://gist.github.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e (about 1.6 MB, sha256 `72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb`). Needs Foundry v1.10.1 and an Ethereum mainnet archive RPC; the tests run on a local fork and send nothing to a real network.\n\n```\ngit init optimism && cd optimism\ngit remote add origin https://github.com/ethereum-optimism/optimism.git\ngit fetch --depth 1 origin 754543da0ed4c4d64707ec6f9f1671ca59653bfe && git checkout FETCH_HEAD\ncurl -L -o op8151-poc.patch 'https://gist.githubusercontent.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e/raw/9ba62ae07b4f515b012fa1d2d678e513377e29b0/op8151-poc.patch'\nshasum -a 256 op8151-poc.patch   # 72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb\ngit apply op8151-poc.patch && cd op8151-poc\nMAINNET_RPC=<archive RPC> ./run-poc.sh    # 12 tests, about a minute; CHAIN=ink or CHAIN=unichain for the other two\n```\n\n`OPTIMISM_DIR=<this checkout> MAINNET_RPC=<archive RPC> WORK=<scratch dir> offchain/run-offchain.sh` (also needs Rust 1.99.1, Go ≥ 1.26 and jq) checks kona-host's value, the Cannon Go VM step, op-challenger's `PerformAction` and the op-dispute-mon unit test.\n\n## References\n\n- bbjubjub on the EIP-8151 Ethereum Magicians thread: [#4](https://ethereum-magicians.org/t/27690/4) (15 Feb 2026) describes this mechanism against an earlier version of the EIP, used by a challenger against a correct proposal (\"the fault proof game executes the precompile on L1 and stores the result\"), and [#6](https://ethereum-magicians.org/t/27690/6) (19 Feb 2026) names the risk to L2 bridges.\n- [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151)'s Security Considerations warn about L2 fault proofs; the [first merged text](https://github.com/ethereum/EIPs/blob/d84e3da074/EIPS/eip-8151.md?plain=1#L137) (line 137) names both kinds of fix: \"removing such acceleration, or migrating to a pure recovery primitive\".\n- #19381 (precompile oracle gas for Glamsterdam).\n\nNew here: the overwrite (loading the key early doesn't protect it), the end-to-end run on deployed bytecode for three chains, and the two changes above that don't fix it.\n",
+      "createdAt": "2026-12-01T11:19:49Z",
+      "closedAt": null,
+      "state": "OPEN",
       "commentCount": 2
     },
     {
@@ -32,6 +44,18 @@
       "commentCount": 1
     },
     {
+      "id": "I_kwDODjvEJM75oOvi",
+      "title": "fix(op-service): CachingReceiptsProvider leaks fetching lock on FetchReceipts error",
+      "author": "cuiweixie",
+      "number": 19875,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Problem\n\n`CachingReceiptsProvider.FetchReceipts` registers a per-block mutex in `fetching` and removes it after a successful fetch. If `inner.FetchReceipts` returns an error, the code returned without `deleteFetchingLock`, leaving the map entry (and mutex) behind indefinitely.\n\n## Expected\n\nRemove the fetching lock for the block hash on error, same as on success.\n\n## PR\n\nTracked in the linked pull request.",
+      "createdAt": "2026-04-01T16:02:11Z",
+      "closedAt": "2026-12-07T18:06:34Z",
+      "state": "CLOSED",
+      "commentCount": 1
+    },
+    {
       "id": "I_kwDODjvEJM8AAAABATt9Jg",
       "title": "op-core Extraction: Decouple monorepo from op-geth",
       "author": "sebastianst",
@@ -40,30 +64,6 @@
       "body": "## Goal\n\nSwitch the optimism monorepo's Go services from depending on the [op-geth](https://github.com/ethereum-optimism/op-geth) fork of go-ethereum to upstream [go-ethereum](https://github.com/ethereum/go-ethereum) directly, **without opening any upstream PRs**. OP-Stack-specific code moves into new `op-core/*` packages.\n\n## Plan\n\nFull analysis, rationale, and migration strategy: see [`docs/ai/opgeth-decoupling.md`](https://github.com/ethereum-optimism/optimism/pull/19767) (currently in PR #19767 — will be merged to `develop` and the link updated).\n\nThe plan is organised as sections §0–§13. Each sub-issue below references the relevant section(s).\n\n### Target package layout\n\n| Package | Content |\n|---|---|\n| `op-core/types/` | `DepositTx`, `Receipt` (OP-extended receipt) |\n| `op-core/fees/` | `RollupCostData`, `L1CostFunc`, `NewL1CostFuncFjord`, `OperatorCost`, `TxRollupCostData` |\n| `op-core/params/` | `OptimismConfig`, `ChainConfig` (embeds upstream), `LoadChainConfig` |\n| `op-core/superchain/` | Moved verbatim from op-geth (embedded registry zip + `sync-superchain.sh`); absorbs `op-service/superutil/` |\n| `op-core/eip1559/` | Holocene/Jovian EIP-1559 helpers |\n\n## Scope\n\n**In scope:** op-node, op-service, op-batcher, op-proposer, op-challenger, op-faucet, op-supernode, cannon, op-e2e, op-acceptance-tests, op-devstack.\n\n**Out of scope:**\n- **op-program** (client and host) — depends on op-geth state execution; kona supersedes it (in the monorepo at `rust/kona`).\n- **op-supervisor** — deprecated, being replaced by op-supernode.\n\n## Sub-issues (tracking)\n\nSub-issues will be linked below. Rough phasing:\n\n- **Phase 1 (foundation, parallelisable):** extract packages into `op-core/*`; remove deprecated ProtocolVersions watching.\n- **Phase 2 (swap call-sites):** update imports across op-node / op-service / op-batcher.\n- **Phase 3 (ethclient layer):** make `op-service/sources` the OP-aware client; migrate op-batcher L2 fetch and op-service/txinclude receipts.\n- **Phase 4 (tests):** migrate op-e2e L2 call sites; split `wait.go`; delete `op-e2e/opgeth/`; audit op-devstack/sysgo.\n- **Phase 5 (cutover):** flip `go.mod` to upstream go-ethereum; delete shims.\n\n🤖 *Generated by Claude Code*\n",
       "createdAt": "2026-04-23T11:39:58Z",
       "closedAt": "2026-12-03T15:13:56Z",
-      "state": "CLOSED",
-      "commentCount": 1
-    },
-    {
-      "id": "I_kwDODjvEJM8AAAABMK8zzA",
-      "title": "Update all environments to be fully light node based",
-      "author": "jelias2",
-      "number": 22353,
-      "repository": "ethereum-optimism/optimism",
-      "body": "# Description\n* Prior to the interop hardfork all nodes should be lightnode based, following a supernode and a proxyd-cl",
-      "createdAt": "2026-08-10T15:33:05Z",
-      "closedAt": "2026-12-04T21:44:32Z",
-      "state": "CLOSED",
-      "commentCount": 1
-    },
-    {
-      "id": "I_kwDODjvEJM8AAAABfosHwA",
-      "title": "kona/tests/proofs: audit Karst and Lagoon coverage now that the harness runs on op-reth-test-engine",
-      "author": "sebastianst",
-      "number": 24171,
-      "repository": "ethereum-optimism/optimism",
-      "body": "The kona proof action tests ran on an in-process op-geth L2 engine until #21905. A Karst or Lagoon behaviour that op-geth does not implement could not get a proof test. The harness now runs on op-reth-test-engine, so that limit is gone.\n\n## Task\n\n1. List the consensus changes of Karst and Lagoon from the specs, for derivation and for payload execution.\n2. Map each to a proof test in [`rust/kona/tests/proofs`](https://github.com/ethereum-optimism/optimism/tree/8c35adb181f5192cb5db19499ee2f7ea2731fcce/rust/kona/tests/proofs).\n3. Add a test for each behaviour that has none. Every new test needs a case that fails without the behaviour, e.g. a junk claim or a batch that must be dropped.\n\n## Coverage today\n\n- [`nut_bundle_activation_test.go`](https://github.com/ethereum-optimism/optimism/blob/8c35adb181f5192cb5db19499ee2f7ea2731fcce/rust/kona/tests/proofs/nut_bundle_activation_test.go#L65) covers the Karst and Lagoon activation blocks and the upgrade gas.\n- [`deposit_gas_test.go`](https://github.com/ethereum-optimism/optimism/blob/8c35adb181f5192cb5db19499ee2f7ea2731fcce/rust/kona/tests/proofs/deposit_gas_test.go#L157) runs at Karst.\n- The default fork matrix [ends at Karst](https://github.com/ethereum-optimism/optimism/blob/8c35adb181f5192cb5db19499ee2f7ea2731fcce/rust/kona/tests/proofs/helpers/matrix.go#L139). No matrix test runs at Lagoon.\n\n## Candidates to check first\n\n- Karst maps to Osaka: the Osaka EVM changes on L2, and the payload versions op-node selects [from Karst on](https://github.com/ethereum-optimism/optimism/blob/8c35adb181f5192cb5db19499ee2f7ea2731fcce/op-node/rollup/types.go#L797-L799).\n- A batch with user transactions in the Karst or Lagoon activation block [is dropped](https://github.com/ethereum-optimism/optimism/blob/8c35adb181f5192cb5db19499ee2f7ea2731fcce/op-node/rollup/derive/batches.go#L137-L144).\n- Lagoon activates Sequencer-Defined Metering: a batch that carries a PostExec transaction is rejected before Lagoon and accepted from it ([`IsSDM`](https://github.com/ethereum-optimism/optimism/blob/8c35adb181f5192cb5db19499ee2f7ea2731fcce/op-node/rollup/toggles.go#L26-L30)). No proof test mentions PostExec transactions.\n- Add Lagoon to the default fork matrix, so the existing tests run at Lagoon too.\n\n🤖 *Co-created with Claude Fable 5.2*\n",
-      "createdAt": "2026-11-16T09:15:05Z",
-      "closedAt": "2026-12-02T10:07:24Z",
       "state": "CLOSED",
       "commentCount": 1
     }
@@ -131,10 +131,10 @@
     }
   ],
   "codeChanges": {
-    "additions": 19954,
-    "deletions": 8236,
-    "files": 403,
-    "commitCount": 322
+    "additions": 22760,
+    "deletions": 9174,
+    "files": 484,
+    "commitCount": 385
   },
   "completedItems": [
     {
@@ -654,6 +654,17 @@
       ]
     },
     {
+      "title": "op-acceptance-tests,op-e2e: test syncing from genesis through Karst with every batch format",
+      "prNumber": 24533,
+      "type": "tests",
+      "body": "`TestSyncTesterHardforks` is the only test that derives a chain from genesis using L1 alone. It stopped at Jovian and only used singular batches with zlib in calldata. So a change could break syncing from genesis through Karst, or with span",
+      "files": [
+        "op-acceptance-tests/tests/sync_tester/sync_tester_hfs/sync_tester_hfs_test.go",
+        "op-e2e/e2eutils/fakebeacon/blobs.go",
+        "op-e2e/e2eutils/fakebeacon/blobs_test.go"
+      ]
+    },
+    {
       "title": "docs: rename opgeth-decoupling.md to upstream-go-ethereum.md",
       "prNumber": 24532,
       "type": "docs",
@@ -1064,12 +1075,32 @@
       ]
     },
     {
+      "title": "op-zk-proposer: add regression tests for children of pending games",
+      "prNumber": 24546,
+      "type": "tests",
+      "body": "Closes #22116.\n\n#22910 fixed the bug in #22116, but it did not reference the issue, so the issue stayed open. This PR adds only the regression tests that the issue asks for.\n\nTwo checks already stop a child of a pending game from becoming t",
+      "files": [
+        "rust/kona/sp1/crates/proposer/src/proposer/scenario/tests.rs"
+      ]
+    },
+    {
       "title": "op-zk-proposer: adopt a timed-out create that lands as the pool drains",
       "prNumber": 24545,
       "type": "other",
       "body": "After a create's confirmation times out, the proposer looked the game's uuid up on the factory and then read the signer's nonces. A create mined between the two reads was missing from the lookup and already out of the pool, so the in-flight",
       "files": [
         "rust/kona/sp1/crates/proposer/src/proposer.rs"
+      ]
+    },
+    {
+      "title": "contracts-bedrock: stop JSON cheatcodes from starving fuzz tests",
+      "prNumber": 24544,
+      "type": "tests",
+      "body": "Five fuzz tests in the heavy-fuzz nightly run only 16–18 times instead of 10,000–20,000 times, and still pass. This makes them fuzz properly again. Only tests change.\n\nSince forge 1.10.1 (#24497), a thread that waits for `vm.parseJson` or `",
+      "files": [
+        "packages/contracts-bedrock/test/libraries/NetworkUpgradeTxns.t.sol",
+        "packages/contracts-bedrock/test/setup/PastNUTBundles.t.sol",
+        "packages/contracts-bedrock/test/setup/Test.sol"
       ]
     },
     {
@@ -1085,6 +1116,36 @@
       ]
     },
     {
+      "title": "kona-node,kona-rpc!: serve optimism_syncStatus from memory",
+      "prNumber": 24542,
+      "type": "other",
+      "body": "kona-node's `optimism_syncStatus` read the L1 head, safe and finalized blocks from L1 on every request, and the L1 watcher answered those requests one at a time with no timeout. One slow L1 read held up every status request queued behind it",
+      "files": [
+        "docs/public-docs/node-operators/kona-node/configuration.mdx",
+        "rust/kona/bin/node/src/flags/engine/providers.rs",
+        "rust/kona/crates/node/rpc/Cargo.toml",
+        "rust/kona/crates/node/rpc/src/l1_state.rs",
+        "rust/kona/crates/node/rpc/src/l1_watcher.rs",
+        "rust/kona/crates/node/rpc/src/lib.rs",
+        "rust/kona/crates/node/rpc/src/rollup/rpc.rs",
+        "rust/kona/crates/node/rpc/src/rollup/safedb_tests.rs",
+        "rust/kona/crates/node/rpc/src/superroot/server/rpc.rs",
+        "rust/kona/crates/node/rpc/src/superroot/server/safedb_tests.rs",
+        "rust/kona/crates/node/rpc/src/superroot/server/safedb_tests/execution_layer.rs",
+        "rust/kona/crates/node/rpc/src/test_utils.rs",
+        "rust/kona/crates/node/service/src/actors/l1_watcher/actor.rs",
+        "rust/kona/crates/node/service/src/actors/l1_watcher/actor/tests.rs",
+        "rust/kona/crates/node/service/src/actors/l1_watcher/blockstream.rs",
+        "rust/kona/crates/node/service/src/actors/l1_watcher/chain.rs",
+        "rust/kona/crates/node/service/src/actors/l1_watcher/mod.rs",
+        "rust/kona/crates/node/service/src/actors/mod.rs",
+        "rust/kona/crates/node/service/src/lib.rs",
+        "rust/kona/crates/node/service/src/service/builder.rs",
+        "rust/kona/crates/node/service/src/service/node/rollup.rs",
+        "rust/kona/crates/node/service/src/service/node/tests.rs"
+      ]
+    },
+    {
       "title": "op-reth: update error responses for sequencer forwarding",
       "prNumber": 24538,
       "type": "other",
@@ -1092,6 +1153,47 @@
       "files": [
         "rust/op-reth/crates/rpc/src/error.rs",
         "rust/op-reth/crates/rpc/src/sequencer.rs"
+      ]
+    },
+    {
+      "title": "kona-gossip,kona-disc: Add --p2p.netrestrict",
+      "prNumber": 24537,
+      "type": "other",
+      "body": "## What\n\nkona-node gets `--p2p.netrestrict` (`KONA_NODE_P2P_NETRESTRICT`): a list of subnets in CIDR notation that the node connects in. Unset, nothing changes.\n\nFor operators:\n\n- Gossip connects only with addresses in the subnets, whether ",
+      "files": [
+        "docs/public-docs/node-operators/kona-node/configuration.mdx",
+        "docs/public-docs/node-operators/kona-node/design/p2p.mdx",
+        "docs/public-docs/node-operators/kona-node/rpc/p2p.mdx",
+        "rust/Cargo.lock",
+        "rust/kona/bin/node/src/flags/p2p.rs",
+        "rust/kona/crates/node/disc/src/builder.rs",
+        "rust/kona/crates/node/disc/src/driver.rs",
+        "rust/kona/crates/node/disc/src/driver/tests/bootnodes.rs",
+        "rust/kona/crates/node/disc/src/driver/tests/bootstore.rs",
+        "rust/kona/crates/node/disc/src/driver/tests/dial.rs",
+        "rust/kona/crates/node/disc/src/driver/tests/mod.rs",
+        "rust/kona/crates/node/disc/src/filter.rs",
+        "rust/kona/crates/node/disc/src/handler.rs",
+        "rust/kona/crates/node/disc/src/test_utils.rs",
+        "rust/kona/crates/node/gossip/src/behaviour.rs",
+        "rust/kona/crates/node/gossip/src/builder.rs",
+        "rust/kona/crates/node/gossip/src/driver.rs",
+        "rust/kona/crates/node/gossip/src/error.rs",
+        "rust/kona/crates/node/gossip/src/gate.rs",
+        "rust/kona/crates/node/gossip/src/gater.rs",
+        "rust/kona/crates/node/gossip/src/lib.rs",
+        "rust/kona/crates/node/gossip/src/metrics/mod.rs",
+        "rust/kona/crates/node/gossip/src/rpc/state.rs",
+        "rust/kona/crates/node/peers/Cargo.toml",
+        "rust/kona/crates/node/peers/src/canonical.rs",
+        "rust/kona/crates/node/peers/src/lib.rs",
+        "rust/kona/crates/node/peers/src/store.rs",
+        "rust/kona/crates/node/service/src/actors/network/builder.rs",
+        "rust/kona/crates/node/service/src/actors/network/config.rs",
+        "rust/kona/crates/node/service/tests/actors/network/mocks/builder.rs",
+        "rust/kona/crates/node/service/tests/actors/network/p2p.rs",
+        "rust/kona/examples/gossip/src/main.rs",
+        "rust/kona/crates/node/peers/src/nodes.rs"
       ]
     },
     {
@@ -1127,6 +1229,45 @@
       ]
     },
     {
+      "title": "op-reth!: treat a missing interop filter as one that rejects every interop tx",
+      "prNumber": 24554,
+      "type": "other",
+      "body": "On a chain that schedules interop, an op-reth node without `--rollup.interop-http` admits interop txs unchecked today, so a filterless block builder includes invalid executing messages and builds invalid blocks. The registry schedules Lagoo",
+      "files": [
+        "docs/public-docs/chain-operators/tools/op-interop-filter.mdx",
+        "docs/public-docs/ko/node-operators/op-reth/cli/op-reth/node.mdx",
+        "docs/public-docs/node-operators/op-reth/cli/op-reth/node.mdx",
+        "op-acceptance-tests/tests/interop/filter/interop_filter_test.go",
+        "op-acceptance-tests/tests/interop/message/interop_happy_tx_test.go",
+        "op-acceptance-tests/tests/interop/message/interop_msg_test.go",
+        "op-acceptance-tests/tests/interop/proofs/serial/interop_fault_proofs_test.go",
+        "op-acceptance-tests/tests/proofs/zk/zk_proposer_test.go",
+        "op-acceptance-tests/tests/superfaultproofs/superfaultproofs.go",
+        "op-acceptance-tests/tests/supernode/interop/reorg/invalid_message_reorg_test.go",
+        "op-acceptance-tests/tests/supernode/interop/reorg/rpc_gate_test.go",
+        "op-devstack/presets/option_validation.go",
+        "op-devstack/presets/options.go",
+        "op-devstack/presets/twol2.go",
+        "op-devstack/sysgo/interop_filter.go",
+        "op-devstack/sysgo/l2_el_opreth.go",
+        "op-devstack/sysgo/mixed_runtime.go",
+        "op-devstack/sysgo/multichain_supernode_runtime.go",
+        "op-devstack/sysgo/permissive_interop_filter.go",
+        "op-devstack/sysgo/preset_config.go",
+        "rust/alloy-op-hardforks/src/lib.rs",
+        "rust/op-reth/crates/cli/tests/snapshots/cli.snap",
+        "rust/op-reth/crates/node/src/args.rs",
+        "rust/op-reth/crates/node/src/node.rs",
+        "rust/op-reth/crates/txpool/src/error.rs",
+        "rust/op-reth/crates/txpool/src/interop_filter/client.rs",
+        "rust/op-reth/crates/txpool/src/interop_filter/errors.rs",
+        "rust/op-reth/crates/txpool/src/interop_filter/metrics.rs",
+        "rust/op-reth/crates/txpool/src/validator.rs",
+        "op-service/txinclude/resubmitter.go",
+        "op-service/txinclude/resubmitter_test.go"
+      ]
+    },
+    {
       "title": "op-conductor: report unhealthy until the first health check result",
       "prNumber": 24552,
       "type": "other",
@@ -1136,6 +1277,15 @@
         "op-conductor/conductor/service_test.go",
         "op-conductor/rpc/api.go",
         "op-devstack/sysgo/singlechain_variants.go"
+      ]
+    },
+    {
+      "title": "op-acceptance-tests: run the ZK proposer test on the upgrade path too",
+      "prNumber": 24561,
+      "type": "tests",
+      "body": "#24524 moved the non-interop ZK fixture to a chain that is deployed with ZK. After that, no acceptance test ran the ZK proposer against a game that an OPCM `upgrade()` installed and the guardian then made respected. That is how an existing ",
+      "files": [
+        "op-acceptance-tests/tests/proofs/zk/non_interop_test.go"
       ]
     },
     {
@@ -1149,17 +1299,68 @@
         "rust/kona/crates/proof/proof-interop/src/provider.rs",
         "rust/kona/crates/proof/proof-interop/src/test_util.rs"
       ]
+    },
+    {
+      "title": "op-service: keep receipt fetch locks registered while callers wait",
+      "prNumber": 24559,
+      "type": "other",
+      "body": "Keeps receipt fetches for the same block serialized through transient RPC errors, including when callers are already waiting. The last caller releases the lock entry. The receipt-source race suite and focused transaction manager, derivation",
+      "files": [
+        "op-service/sources/receipts_caching.go",
+        "op-service/sources/receipts_caching_test.go"
+      ]
+    },
+    {
+      "title": "Fix translation drift",
+      "prNumber": 24582,
+      "type": "bugfix",
+      "body": "## Summary\nAdds the Korean translation of the new security advisories page.\n\n## Changes\n- Added `ko/op-stack/security/security-advisories.mdx`\n- Added the security advisories card to `ko/op-stack/security/index.mdx`\n- Added the page to the ",
+      "files": [
+        "docs/public-docs/docs.json",
+        "docs/public-docs/ko/op-stack/security/index.mdx",
+        "docs/public-docs/ko/op-stack/security/security-advisories.mdx"
+      ]
+    },
+    {
+      "title": "docs: add security advisories page",
+      "prNumber": 24581,
+      "type": "docs",
+      "body": "Adds a Security advisories page under OP Stack > Security, with an RSS feed, a sidebar entry, and a card on the Security overview page.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+      "files": [
+        "docs/public-docs/docs.json",
+        "docs/public-docs/op-stack/security/index.mdx",
+        "docs/public-docs/op-stack/security/security-advisories.mdx"
+      ]
+    },
+    {
+      "title": "op-conductor: expose the bound metrics endpoint",
+      "prNumber": 24579,
+      "type": "other",
+      "body": "In-process op-conductor callers can now discover the metrics URL after startup when the server binds to port `0`. This lets integration tests scrape metrics on an OS-assigned port without reserving one before startup.\n",
+      "files": [
+        "op-conductor/conductor/service.go"
+      ]
+    },
+    {
+      "title": "docs: postpone ZK proofs in the Upgrade 22 notice",
+      "prNumber": 24578,
+      "type": "docs",
+      "body": "**Before:** The Upgrade 22 notice says OP Mainnet and Unichain move to the ZK dispute game on Dec 11 (Sepolia) and Jan 14, 2027 (Mainnet), lists `op-zk-proposer`, and shows the fault proof and proposer releases as \"To be published\". The ZK ",
+      "files": [
+        "docs/public-docs/notices/upgrade-22.mdx",
+        "docs/public-docs/snippets/zk-proofs-status.mdx"
+      ]
     }
   ],
   "topContributors": [
     {
       "username": "sebastianst",
       "avatarUrl": "https://avatars.githubusercontent.com/u/2607372?u=b72d05409d41d8654c6c8c7c174d8534297757dd&v=4",
-      "totalScore": 544.8846422741985,
+      "totalScore": 563.3226422741985,
       "prScore": 434.3646422741985,
-      "issueScore": 4,
-      "reviewScore": 105.5,
-      "commentScore": 1.02,
+      "issueScore": 8,
+      "reviewScore": 119.5,
+      "commentScore": 1.4579999999999997,
       "summary": null
     },
     {
@@ -1175,20 +1376,50 @@
     {
       "username": "geoknee",
       "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
-      "totalScore": 187.53166466251128,
-      "prScore": 95.75366466251127,
+      "totalScore": 241.32441571686903,
+      "prScore": 131.04641571686903,
       "issueScore": 2,
-      "reviewScore": 89,
+      "reviewScore": 107.5,
       "commentScore": 0.7779999999999999,
       "summary": null
     },
     {
       "username": "nonsense",
       "avatarUrl": "https://avatars.githubusercontent.com/u/50459?u=5dec4acc1aaa51471b718aa578918f3f0970282c&v=4",
-      "totalScore": 175.72713468849093,
+      "totalScore": 216.72713468849093,
       "prScore": 104.22713468849095,
       "issueScore": 0,
-      "reviewScore": 71.5,
+      "reviewScore": 112.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "aakoshh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
+      "totalScore": 158.76387557283724,
+      "prScore": 133.56387557283722,
+      "issueScore": 2,
+      "reviewScore": 23,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "wwared",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
+      "totalScore": 148.08022437723423,
+      "prScore": 57.680224377234225,
+      "issueScore": 4,
+      "reviewScore": 86,
+      "commentScore": 0.4,
+      "summary": null
+    },
+    {
+      "username": "bitwiseguy",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
+      "totalScore": 137.60694226794132,
+      "prScore": 81.60694226794132,
+      "issueScore": 0,
+      "reviewScore": 56,
       "commentScore": 0,
       "summary": null
     },
@@ -1200,6 +1431,16 @@
       "issueScore": 0,
       "reviewScore": 19,
       "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "joshklop",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/31332481?v=4",
+      "totalScore": 129.96329512325525,
+      "prScore": 66.46329512325525,
+      "issueScore": 0,
+      "reviewScore": 63.5,
+      "commentScore": 0,
       "summary": null
     },
     {
@@ -1223,23 +1464,23 @@
       "summary": null
     },
     {
-      "username": "joshklop",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/31332481?v=4",
-      "totalScore": 119.96329512325525,
-      "prScore": 66.46329512325525,
+      "username": "mintlify",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
+      "totalScore": 119.24304161818036,
+      "prScore": 118.16704161818035,
       "issueScore": 0,
-      "reviewScore": 53.5,
-      "commentScore": 0,
+      "reviewScore": 0,
+      "commentScore": 1.0759999999999998,
       "summary": null
     },
     {
-      "username": "bitwiseguy",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
-      "totalScore": 115.8016497214443,
-      "prScore": 59.8016497214443,
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 105.77242351400095,
+      "prScore": 48.37242351400094,
       "issueScore": 0,
-      "reviewScore": 56,
-      "commentScore": 0,
+      "reviewScore": 57,
+      "commentScore": 0.4,
       "summary": null
     },
     {
@@ -1253,33 +1494,13 @@
       "summary": null
     },
     {
-      "username": "wwared",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
-      "totalScore": 86.2,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 86,
-      "commentScore": 0.2,
-      "summary": null
-    },
-    {
-      "username": "mintlify",
-      "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
-      "totalScore": 85.9087983664875,
-      "prScore": 85.0327983664875,
-      "issueScore": 0,
-      "reviewScore": 0,
-      "commentScore": 0.8759999999999999,
-      "summary": null
-    },
-    {
       "username": "claude",
-      "avatarUrl": "https://avatars.githubusercontent.com/in/1236702?v=4",
-      "totalScore": 82.46104188619762,
-      "prScore": 82.46104188619762,
+      "avatarUrl": "https://avatars.githubusercontent.com/u/81847?u=577eaff0520b33aadc0f9fb6d11f5cdb2dd9486e&v=4",
+      "totalScore": 91.41076084241466,
+      "prScore": 91.21076084241467,
       "issueScore": 0,
       "reviewScore": 0,
-      "commentScore": 0,
+      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -1290,6 +1511,26 @@
       "issueScore": 0,
       "reviewScore": 10,
       "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "Wazabie",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
+      "totalScore": 73.96579429983989,
+      "prScore": 53.42579429983988,
+      "issueScore": 0,
+      "reviewScore": 20,
+      "commentScore": 0.54,
+      "summary": null
+    },
+    {
+      "username": "Inphi",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/3516807?u=760e102e0dd9d0d8c7361293c2b6c326e5bbf61a&v=4",
+      "totalScore": 73.5802898041613,
+      "prScore": 34.8802898041613,
+      "issueScore": 0,
+      "reviewScore": 38.5,
+      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -1305,11 +1546,41 @@
     {
       "username": "maurelian",
       "avatarUrl": "https://avatars.githubusercontent.com/u/23033765?u=2e7a6d419d3bcf8c495155dad1fd1c7575eab951&v=4",
-      "totalScore": 65.48070992847437,
+      "totalScore": 70.48070992847437,
       "prScore": 36.042709928474366,
       "issueScore": 0,
-      "reviewScore": 29,
+      "reviewScore": 34,
       "commentScore": 0.43799999999999994,
+      "summary": null
+    },
+    {
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 68.0437738965761,
+      "prScore": 43.5437738965761,
+      "issueScore": 0,
+      "reviewScore": 24.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xiamflux",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
+      "totalScore": 67.60947806376006,
+      "prScore": 67.60947806376006,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nove-renovate",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 64.28953566909723,
+      "prScore": 64.28953566909723,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
       "summary": null
     },
     {
@@ -1333,33 +1604,13 @@
       "summary": null
     },
     {
-      "username": "Wazabie",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
-      "totalScore": 55.07959386698131,
-      "prScore": 39.539593866981306,
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 52.721404468249034,
+      "prScore": 52.721404468249034,
       "issueScore": 0,
-      "reviewScore": 15,
-      "commentScore": 0.54,
-      "summary": null
-    },
-    {
-      "username": "sbvegan",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
-      "totalScore": 53.66318026230808,
-      "prScore": 15.763180262308081,
-      "issueScore": 0,
-      "reviewScore": 37.5,
-      "commentScore": 0.4,
-      "summary": null
-    },
-    {
-      "username": "Inphi",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/3516807?u=760e102e0dd9d0d8c7361293c2b6c326e5bbf61a&v=4",
-      "totalScore": 53.51915686865115,
-      "prScore": 14.81915686865115,
-      "issueScore": 0,
-      "reviewScore": 38.5,
-      "commentScore": 0.2,
+      "reviewScore": 0,
+      "commentScore": 0,
       "summary": null
     },
     {
@@ -1393,42 +1644,12 @@
       "summary": null
     },
     {
-      "username": "aakoshh",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
-      "totalScore": 48.2437738965761,
-      "prScore": 43.5437738965761,
-      "issueScore": 0,
-      "reviewScore": 4.5,
-      "commentScore": 0.2,
-      "summary": null
-    },
-    {
-      "username": "nove-renovate",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
-      "totalScore": 47.89164039629887,
-      "prScore": 47.89164039629887,
-      "issueScore": 0,
-      "reviewScore": 0,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
       "username": "opkargig",
       "avatarUrl": "https://avatars.githubusercontent.com/u/351258109?u=48c021be6a1234600161002dd523d30a3b25b099&v=4",
       "totalScore": 43.25850854035332,
       "prScore": 36.25850854035332,
       "issueScore": 2,
       "reviewScore": 5,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "nove-superchain-registry",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
-      "totalScore": 43.12056155905148,
-      "prScore": 43.12056155905148,
-      "issueScore": 0,
-      "reviewScore": 0,
       "commentScore": 0,
       "summary": null
     },
@@ -1453,12 +1674,12 @@
       "summary": null
     },
     {
-      "username": "0xiamflux",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
-      "totalScore": 36.66276301206815,
-      "prScore": 36.66276301206815,
+      "username": "ZakAyesh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/44901995?u=4dad258f3251b54cf1513748b7361b5d7c92db6d&v=4",
+      "totalScore": 35.94610650459726,
+      "prScore": 31.44610650459726,
       "issueScore": 0,
-      "reviewScore": 0,
+      "reviewScore": 4.5,
       "commentScore": 0,
       "summary": null
     },
@@ -1483,12 +1704,12 @@
       "summary": null
     },
     {
-      "username": "sjonpaulbrown",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
-      "totalScore": 19.5,
-      "prScore": 0,
+      "username": "cogito233",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/37894651?u=a4c4c6891b1477ce2f51407cdba8cd66382503f7&v=4",
+      "totalScore": 17.831497031265826,
+      "prScore": 17.831497031265826,
       "issueScore": 0,
-      "reviewScore": 19.5,
+      "reviewScore": 0,
       "commentScore": 0,
       "summary": null
     },
@@ -1539,6 +1760,16 @@
       "prScore": 0,
       "issueScore": 0,
       "reviewScore": 9.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "jeranaias",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/195714926?v=4",
+      "totalScore": 8.327213344056215,
+      "prScore": 8.327213344056215,
+      "issueScore": 0,
+      "reviewScore": 0,
       "commentScore": 0,
       "summary": null
     },
@@ -1600,6 +1831,16 @@
       "issueScore": 0,
       "reviewScore": 5,
       "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "rene-founder",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/150087361?u=fc73db9e434adecebc3c2948323d10681bd97ffe&v=4",
+      "totalScore": 4.2,
+      "prScore": 0,
+      "issueScore": 4,
+      "reviewScore": 0,
+      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -1673,9 +1914,9 @@
       "summary": null
     }
   ],
-  "newPRs": 63,
-  "mergedPRs": 59,
-  "newIssues": 8,
-  "closedIssues": 21,
-  "activeContributors": 65
+  "newPRs": 78,
+  "mergedPRs": 71,
+  "newIssues": 14,
+  "closedIssues": 28,
+  "activeContributors": 70
 }
