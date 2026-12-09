@@ -1,0 +1,106 @@
+{
+  "interval": {
+    "intervalStart": "2026-12-09T00:00:00.000Z",
+    "intervalEnd": "2026-12-10T00:00:00.000Z",
+    "intervalType": "day"
+  },
+  "repository": "ethereum-optimism/optimism",
+  "overview": "From 2026-12-09 to 2026-12-10, ethereum-optimism/optimism had 0 new PRs (0 merged), 0 new issues, and 10 active contributors.",
+  "topIssues": [],
+  "topPRs": [
+    {
+      "id": "PR_kwDODjvEJM8AAAABLmILpg",
+      "title": "ci: add an optional RWX shadow that leaves CircleCI unchanged",
+      "author": "teddyknox",
+      "number": 23783,
+      "body": "Adds RWX as an optional shadow of the CircleCI PR workloads, without changing anything CircleCI runs. It replaces the approach of #23151, which rerouted about 66 CircleCI jobs through new evidence-collecting wrappers and edited justfiles and product code to feed them; that made CircleCI itself part of the experiment and hard to approve. Here CircleCI stays the only required CI, and RWX can be turned off or deleted without touching it.\n\n**CircleCI is unchanged.** `git diff origin/develop -- .circleci justfile op-acceptance-tests rust/justfile packages op-deployer` is empty. Outside `.rwx/` and `ops/ci/`, the PR adds two CODEOWNERS lines (`/.rwx/` and `/ops/ci/` → cloud-security, as in #23151), the operator guide `docs/ai/rwx-shadow-ci.md`, and its index line in `AGENTS.md`.\n\n**When RWX runs.** GitHub pushes to `develop`, and pushes to opt-in branches named `rwx/*`; plus RWX's `develop`-only cache-rebuild runs and manual `rwx run`. Contributor PRs never start a run or get an RWX status check (in #23151, `rust-e2e.yml` and `selector-upload.yml` fired on every branch push). None of the RWX checks is required.\n\n**Cost.** Each `develop` push starts three RWX runs: `pr-gates.yml` (every shadowed PR workload, then the gate mirrors), `rust-e2e.yml` and `selector-upload.yml`. RWX may also start `develop`-only cache-rebuild runs. Teddy holds the cost figures privately; they are not published here. Pilot observation, not a measurement of this branch: on #23151's head (2216cd4069) the three runs took about 39, 19 and 2.5 minutes wall clock.\n\n**Turning it off.** Set the `if:` of the three `on.github.push` triggers (`pr-gates.yml`, `rust-e2e.yml`, `selector-upload.yml`) to `false` and merge; or, immediately, a GitHub org owner suspends the RWX GitHub App or removes this repository from it. Deleting `.rwx/`, `ops/ci/`, the guide and the two CODEOWNERS lines removes it completely.\n\n**Product-code hooks.** None remain. RWX now calls the unchanged recipes and scripts that CircleCI calls, or does the work in its own wrapper:\n\n| #23151 hook | RWX here |\n| --- | --- |\n| `OP_DEPLOYER_TEST_BINARY` in `cli_runner_test.go` | The CLI test's `TestMain` builds op-deployer at verdict time, as on CircleCI: a cold build (about 35 s locally) on the four verdict workers that run the CLI groups, off the critical path |\n| Runtime `CARGO_BIN_EXE_lokahi` lookup in `rust/lokahi/tests/cli.rs` | The unit-test worker extracts the nextest archive at the producer's target path, so the compile-time path resolves |\n| Coverage replay in `go-ffi/trie*.go` | RWX runs coverage unseeded, like CircleCI |\n| `vm.skip` reasons and the `DisputeGameFactory` fork fix in Solidity tests | Not needed: RWX runs the same fork configuration as CircleCI |\n| Root `justfile`: Go runner and `_nut-prefork-state-for` reroutes | RWX runs its own Go runner over `just list-test-packages`, and the unchanged `just _check-nut-prefork-states` |\n| `op-acceptance-tests/justfile` sharding and reports | The unchanged recipe; RWX answers its `circleci tests split` call with RWX's own shard plan |\n| `rust/justfile` `print_commands` | The unchanged `hack` / `hack-tests-default` recipes, as CircleCI calls them |\n| `nut-provenance-verify` reports, `test-interop-deposits-diff.sh` and `make-summary-deployment.sh` capture | The commands' exit status and logs |\n| `ops/check-changed`, `.gitignore`, `.dockerignore` | Not needed: RWX does not call `check-changed`, its routing ignores `.ci/`, and no Docker build copies `.ci/` |\n| `fetch-witness-tar.sh` retry | Owned by #23772; RWX inherits it when that lands |\n| `generate-flaky-tests-report.sh` anonymous API access | The only one RWX cannot avoid, so this PR drops the flaky-report shadow instead. Restoring it needs that script change (acceptance-test owners) or a CircleCI API token in an RWX vault |\n\n**What changed relative to #23151.** The first commit imports `.rwx/` and `ops/ci/` verbatim from 2216cd4069, so the later commits show every change.\n- RWX selects workloads by running CircleCI's own routing data and policy (`.circleci/routing.yml`, `collect-params.sh`, `compute-workflow-conditions.sh`) read-only, instead of a forked copy. A change under `.rwx/` or `ops/ci/` selects every workload.\n- Removed what only CircleCI used: the forked routing scripts and their decision-tree tests, the 19 parity comparers that read CircleCI wrapper evidence, CircleCI adapter tests, and orphaned contract scripts. Kept `compare-ci.py`, which compares RWX results with CircleCI's normal JUnit/Go JSON/test-metadata output, and `circle-alignment.py`, which fails when a CircleCI gate's `requires:` stops matching `pr-gates.json` (it passes against `develop`).\n- Dropped the flaky-report shadow: it needs either the #23151 edit to `generate-flaky-tests-report.sh` (anonymous API access) or a CircleCI API token in an RWX vault.\n- Removed every reference to `codex/rwx-ci-pilot`, including the pinned L2 fork snapshot; RWX forks OP Mainnet at `latest`, like CircleCI's PR job.\n- Fixed verdicts that reported false failures: an all-skipped contract selection (now counted as executed, like `check-junit-tests-ran.sh`); passing `compile_fail` doctests and `#[should_panic]` tests in the Rust and SP1 reports; Go 1.24+ `build-output`/`build-fail` events in `ci-test-results.py`; Semgrep findings, which `--json` hid from the log, are printed again.\n- Every `ops/ci` unit test runs in RWX when `ops/ci/` or `.rwx/` changes: such a change selects every workload, each workload's `helper-tests` task runs its tests, and the new `ci-unit-tests` task runs the shared ones. `test_ci_layout.py` fails when no task runs a test file.\n\n**Trade-off.** CircleCI no longer emits the byte-level parity evidence that #23151's wrappers produced, so RWX results are compared with CircleCI's normal artifacts.\n\n**Before `rwx/*` branches work end to end**, an RWX admin needs to grant `refs/heads/rwx/*` on the test-only `optimism-go-tests-rpc-shadow` vault. Its repository grants are `develop` and `codex/rwx-ci-pilot` today; the pilot grant can go once #23151 closes. The cache vault `optimism-op-reth-shadow` keeps its `develop`-only write grant.\n\n**Validation.** `rwx lint --dir .rwx` reports no errors (19 warnings: `mise/install` 1.1.1 exists; this PR keeps the 1.1.0 that #23151 ran with). Locally, every `ops/ci` unit test passes (396 + 44; 41 live-toolchain fixtures skip on macOS and run inside their RWX tasks), `circle-alignment.py` passes against `develop`'s CircleCI config, and ShellCheck and shfmt are clean. No hosted RWX run has been made from this branch yet.\n\n**Review.** A CI-config review and a code review both found that CircleCI's routing omits the flags it does not enable, which turned the RWX gates red on opt-in `rwx/*` pushes without contract or Rust changes; 3e784c8acb fixes it and the routing test now fails without the fix. Accepted without a code change, please confirm:\n- `required-rust-e2e` has no alignment check: its job list in `ops/ci/runtime/rust-e2e.py` matches CircleCI today and must be kept in step by hand (documented).\n- The routing adapter inherits CircleCI's fixed `/tmp/pipeline-parameters.json`. RWX tasks are isolated; only two concurrent local runs of `test_rwx_metadata.py` would collide.\n- The import commit still has #23151's unconditional push triggers, so this PR must be squash-merged (the repository default) and that commit never pushed as a branch head.\n- The runtime scripts keep their now-unused `--provider circleci` modes, to keep this diff close to #23151; removing them is a separate cleanup.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-10-29T18:05:22Z",
+      "mergedAt": null,
+      "additions": 15483,
+      "deletions": 0
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABQgiuOQ",
+      "title": "op-chain-ops: add interop reorg stress tooling",
+      "author": "karlfloersch",
+      "number": 24297,
+      "body": "Adds two op-chain-ops tools for stress-testing interop invalidation on a devnet whose interop filter lets invalid executing messages through, such as one running the permissive filter mock.\n\n- `interop-safety-check` independently re-validates every `CrossL2Inbox` executing message up to each op-supernode's cross-safe head against the initiating log, using that supernode's own ELs. It also checks that all supernodes agree on the cross-safe chain, that given invalidated transactions are gone, that replaced blocks hold only deposits, and that cross-safe keeps advancing. It answers the main safety question of an invalidation test, whether an invalid message ever reaches cross-safe, without trusting any supernode's decision.\n- `interop-smoke invalid-spam` sends invalid executing messages back to back on both chains, without waiting for reorgs, so nearly every batch has to be invalidated. The existing `invalid-message` subcommand waits for each reorg, which limits it to a few invalidations per run.\n\nOn the two-chain int-reorg-0 devnet (three supernodes, three conductor-managed sequencers per chain), the safety check ran every 30s through repeated single, multi-block and chained invalidations. It found no invalid executing message in any supernode's cross-safe chain, and the supernodes always agreed.\n\nLimitations:\n- The safety check reads each supernode's cross-safe head through its rollup RPC. It needs one EL per supernode per chain, so that it validates against the same chain view.\n- `invalid-spam` only lands transactions when the sequencers' interop filter accepts invalid messages.\n\nNo effect on users; these are test tools. The repo's review agents were not run on this draft.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-19T20:57:08Z",
+      "mergedAt": null,
+      "additions": 1026,
+      "deletions": 0
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABT-SoCw",
+      "title": "op-reth: warn at startup when Lagoon is scheduled without an interop filter",
+      "author": "joshklop",
+      "number": 24551,
+      "body": "* Add a warning log when Lagoon is scheduled but no interop filter is configured, alerting sequencer operators of a potential misconfiguration.\n* Fix a bug by removing a misleading log message: previously this log message stated whether the interop filter was enabled or disabled based on whether Lagoon was scheduled. These are different settings and thus the log message could be incorrect.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-03T21:32:33Z",
+      "mergedAt": null,
+      "additions": 165,
+      "deletions": 33
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABQh_J0w",
+      "title": "op-node: retry a failed forkchoice update on the next sync step",
+      "author": "karlfloersch",
+      "number": 24303,
+      "body": "A re-syncing op-supernode on op-reth stopped deriving a chain for good after it rebuilt an invalidated block. The node had followed unsafe gossip far ahead, so making the rebuilt block canonical needed a reorg of about 9,600 blocks. The forkchoice update for it timed out while op-reth executed the reorg. The op-node had already advanced its heads to the new block. The next derivation step read that block back from the EL as the parent of the next one. op-reth does not serve non-canonical blocks, so the read returned \"not found\" on every retry. No new head, L1 origin, idle or finality event fired, so the forkchoice update was never sent again. op-reth logged \"no consensus updates received for a while\" and stayed on the old chain.\n\nThe sync step used to re-send the forkchoice state on every step. #19638 removed that call as redundant. This change restores it, but only after a failed update, so the batched safe-head updates from #19638 are unchanged. A retry that op-reth answers with SYNCING still triggers the existing CL-sync reset.\n\nThis does not make deep reorgs on op-reth fast. It only stops a failed update from stranding derivation.\n\nTests: `TestSyncStepRetriesFailedForkchoiceUpdate` fails without the fix and passes with it. The `op-node/rollup/{driver,engine,attributes,sequencing}` tests pass.\n\nReview agents were not run for this draft.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-19T22:52:15Z",
+      "mergedAt": null,
+      "additions": 83,
+      "deletions": 0
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABQgjg2g",
+      "title": "op-node: keep a follow-source reorg target while the EL syncs it",
+      "author": "karlfloersch",
+      "number": 24298,
+      "body": "A light-node (follow-source) sequencer could livelock after an interop invalidation. When its chain diverged from the upstream it force-reset onto the upstream block. If its EL did not have that block yet (here, a supernode's deposits-only replacement that was never gossiped), the forkchoice update returned SYNCING. In CL-sync mode that triggered a reset back to the EL's old head, so the sequencer built on the invalidated fork again and cancelled the EL's fetch. On a two-chain interop devnet this kept every chain A sequencer on the invalidated block for more than ten minutes. The batcher refused to post from the looping node, and the chain's safe head stopped.\n\nWith this change, a follow-source node keeps the upstream target when the EL answers SYNCING. It re-sends the forkchoice update each follow round until the EL reports VALID. A sequencer's build attempts in the meantime fail with the existing temporary SYNCING error instead of extending the fork. Nodes without a follow source are unchanged.\n\nThe EL still has to obtain the upstream block, via EL p2p or gossip. The related op-supernode change that keeps replacement blocks gossiped after a rewind is ethereum-optimism/optimism#24296. kona-node's follow mode was not checked for the same behavior.\n\nReview agents were not run for this draft.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-19T20:58:10Z",
+      "mergedAt": null,
+      "additions": 76,
+      "deletions": 0
+    }
+  ],
+  "codeChanges": {
+    "additions": 0,
+    "deletions": 0,
+    "files": 0,
+    "commitCount": 3
+  },
+  "completedItems": [],
+  "topContributors": [
+    {
+      "username": "maurelian",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/23033765?u=2e7a6d419d3bcf8c495155dad1fd1c7575eab951&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xiamflux",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
+      "totalScore": 4.7,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0.2,
+      "summary": null
+    }
+  ],
+  "newPRs": 0,
+  "mergedPRs": 0,
+  "newIssues": 0,
+  "closedIssues": 0,
+  "activeContributors": 10
+}
