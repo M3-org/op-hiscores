@@ -5,35 +5,210 @@
     "intervalType": "day"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-12-11 to 2026-12-12, ethereum-optimism/optimism had 1 new PRs (0 merged), 0 new issues, and 11 active contributors.",
-  "topIssues": [],
+  "overview": "From 2026-12-11 to 2026-12-12, ethereum-optimism/optimism had 5 new PRs (6 merged), 2 new issues, and 23 active contributors.",
+  "topIssues": [
+    {
+      "id": "I_kwDODjvEJM8AAAABnfsX-g",
+      "title": "op-reth: `--proofs-history` serves `debug_*` over HTTP without the `debug` namespace",
+      "author": "karlb",
+      "number": 24623,
+      "repository": "ethereum-optimism/optimism",
+      "body": "With `--proofs-history`, `debug_executionWitness`, `debug_executePayload` and `debug_proofsSyncStatus` are reachable over HTTP even when `debug` isn't in `--http.api`. Is this intended?\n\nReproduced on `544e0710`:\n\n```bash\nop-reth init --chain dev --datadir db\nop-reth proofs init --chain dev --datadir db --proofs-history.storage-path proofs\nop-reth node --dev --chain dev --datadir db --http --proofs-history --proofs-history.storage-path proofs\n\ncurl -s localhost:8545 -H 'content-type: application/json' \\\n  -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"debug_proofsSyncStatus\",\"params\":[]}'\n```\n\nThis returns a result even though `debug` isn't enabled.\n\n[`replace_configured`](https://github.com/ethereum-optimism/optimism/blob/544e0710e97469d96dc1dbb0b4a76d31aba3bc6a/rust/op-reth/crates/node/src/node.rs#L455) doesn't appear to check the enabled namespaces. If this is unintended, `add_or_replace_if_module_configured(RethRpcModule::Debug, ...)` might be enough.",
+      "createdAt": "2026-12-11T13:19:36Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 1
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABnkBIFg",
+      "title": "op-supernode: A chain stops deriving after an invalidated block in EL-sync mode",
+      "author": "aakoshh",
+      "number": 24628,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Summary\n\nWith `SYNCMODE=execution-layer` and op-reth, a supernode stops deriving a chain after it invalidates one of that chain's blocks. No restart is needed to trigger this, and from the code it doesn't recover by itself.\n\n- A new virtual node in this mode derives nothing until one unsafe payload completes its initial EL sync.\n- While a denied block is above the finalized head, op-node drops every unsafe payload.\n- Finality only advances through derivation, so each side waits for the other.\n\nAn invalidation replaces the virtual nodes of all chains, so the new virtual node of the invalidated chain starts in exactly this state.\n\n`consensus-layer` mode is not affected: derivation starts there without waiting for an unsafe payload.\n\n## Who is affected\n\nOperators who run op-supernode with op-reth and set a chain's sync mode to `execution-layer`. The default is `consensus-layer`. #24616 reports that `--vn.all.syncmode=execution-layer` is currently ignored, so its workaround, or a fix, will expose more operators to this.\n\n## What can trigger it\n\nWe know of no way for an outside user to trigger this alone: the interop filter rejects invalid executing messages, and deposits can't execute messages. It takes a filter or sequencer fault, or a reorg that removes a source block after another chain has executed a message from it. This makes recovery from such an event fail; it doesn't cause one.\n\n## Reproduction\n\nBranch: [`af/supernode-denial-el-sync`](https://github.com/ethereum-optimism/optimism/tree/af/supernode-denial-el-sync) ([diff against `develop`](https://github.com/ethereum-optimism/optimism/compare/develop...af/supernode-denial-el-sync)). The tests are meant to fail until this is fixed.\n\n**Acceptance test**, two chains with op-reth. The supernode recovers from a restart, then chain B gets an invalid executing message:\n\n```\n(cd packages/contracts-bedrock && mise exec -- just install build-no-tests)\nRUST_JIT_BUILD=1 mise exec -- go test ./op-acceptance-tests/tests/supernode/interop/reorg/ -run TestSupernodeRecoversFromInvalidMessage -count=1 -timeout 30m -v\n```\n\n| Virtual nodes | Result |\n|---|---|\n| `consensus-layer` | passes |\n| `execution-layer` | **fails**: chain B's local-safe head is still 0 after two minutes |\n\nChain A has no denied block, and its virtual node is replaced at the same moment. In the failing run, over those two minutes:\n\n| New virtual node | Chain A | Chain B |\n|---|---|---|\n| Unsafe payloads received | 60 | 60 |\n| Unsafe payloads inserted | 60 | **0** |\n| Safe heads recorded | 93 | **0** |\n\nChain B's log, which is also what to look for on a live supernode:\n\n```\nadded block to deny list        invalidatedBlock=b0fdee..ce10e6:30\nchain rewind completed          rewindTargetBlock=74fbb5..184eb8:29\nStarting EL sync\nGating unsafe ingestion during invalidation recovery   maxDeniedHeight=30 finalized=000000..000000:0\n```\n\nNeither `Finished EL sync` nor `Resuming unsafe ingestion` follows.\n\n**Unit tests** of the engine controller:\n\n```\nmise exec -- go test ./op-node/rollup/engine/ -run TestInitialELSync -count=1 -v\n```\n\n| Test | Result |\n|---|---|\n| `TestInitialELSyncCompletesDuringRecovery/no_denial` | passes |\n| `TestInitialELSyncCompletesDuringRecovery/denial_above_finalized` | **fails** |\n| `TestInitialELSyncStartsDespiteFinalizedDenial` | **fails** |\n\nExisting tests miss this because the invalid-message tests run the supernode's virtual nodes in `consensus-layer` mode, and the supernode EL-sync tests have no invalidation.\n\n## How it gets stuck\n\nLinks are to `develop` at `a760e163ea`. The same code is in `op-supernode/v1.2.1-rc.1`.\n\n1. op-supernode adds the block to its deny list, which is kept on disk. It stops the virtual nodes, rewinds the engine, and starts new virtual nodes ([`chain_container.go`](https://github.com/ethereum-optimism/optimism/blob/a760e163ea/op-supernode/supernode/chain_container/chain_container.go#L756)).\n2. The new engine controller waits for its initial EL sync. op-reth supports EL sync after finalization, so op-node doesn't skip it when the engine already has a finalized block.\n3. `SyncStep` returns early until that sync completes ([`sync_deriver.go`](https://github.com/ethereum-optimism/optimism/blob/a760e163ea/op-node/rollup/driver/sync_deriver.go#L257)), so nothing is derived.\n4. Only an inserted unsafe payload can complete the sync, but `unsafeDenyGatingActive` drops them all ([`engine_controller.go`](https://github.com/ethereum-optimism/optimism/blob/a760e163ea/op-node/rollup/engine/engine_controller.go#L762)).\n5. Without derivation the replacement block isn't built, and finality doesn't pass the denied height.\n\n**Denials that are already final may block a start too.** The new controller hasn't loaded its heads yet, so the gate compares the denied height with block 0 (`finalized=000000..000000:0` above) and not with the engine's finalized block. If so, any restart in this mode gets stuck once a chain has an entry in its deny list. This is shown only by the last unit test, not on a whole supernode.\n\n## Workaround\n\nSet the virtual nodes to `consensus-layer`. The acceptance test passes in that mode, but we haven't tested switching a supernode that is already stuck.\n\n## Possible fix\n\n1. When the gate is closed and the engine already has a finalized block, skip the initial EL sync and start deriving. op-node already does this for engines that don't support EL sync after finalization. A throwaway version of this makes the acceptance test and `denial_above_finalized` pass; it isn't on the branch.\n2. Compare denials with the engine's finalized block when the controller hasn't loaded its own. This is for denials that are already final.\n\nLetting the first payload through the gate would also end the wait, but the engine could then sync back to the invalidated branch, which the gate (#21991) exists to prevent.\n\nStill to decide: what to do when the deny list has entries but the engine has no finalized block, for example after its data was wiped.\n\n",
+      "createdAt": "2026-12-11T17:12:20Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    }
+  ],
   "topPRs": [
     {
-      "id": "PR_kwDODjvEJM8AAAABV-RqSg",
-      "title": "security: Update module golang.org/x/net to v0.64.0 [SECURITY]",
-      "author": "nove-renovate",
-      "number": 24622,
-      "body": "This PR contains the following updates:\n\n| Package | Change | [Age](https://docs.renovatebot.com/merge-confidence/) | [Confidence](https://docs.renovatebot.com/merge-confidence/) |\n|---|---|---|---|\n| [golang.org/x/net](https://pkg.go.dev/golang.org/x/net) | [`v0.62.0` → `v0.64.0`](https://cs.opensource.google/go/x/net/+/refs/tags/v0.62.0...refs/tags/v0.64.0) | ![age](https://developer.mend.io/api/mc/badges/age/go/golang.org%2fx%2fnet/v0.64.0?slim=true) | ![confidence](https://developer.mend.io/api/mc/badges/confidence/go/golang.org%2fx%2fnet/v0.62.0/v0.64.0?slim=true) |\n\n---\n\n### Excessive CPU consumption in IDNA processing in net/http\n[CVE-2026-97044](https://nvd.nist.gov/vuln/detail/CVE-2026-97044) / [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051)\n\n<details>\n<summary>More information</summary>\n\n#### Details\nConversion of Unicode hostnames to ASCII did not limit the maximum size of DNS labels, resulting in potential excessive CPU consumption while processing a long, invalid hostname. IDNA processing now checks the length of labels for validity before conversion.\n\n#### Severity\nUnknown\n\n#### References\n- [https://go.dev/cl/851666](https://go.dev/cl/851666)\n- [https://go.dev/cl/851765](https://go.dev/cl/851765)\n- [https://go.dev/cl/868821](https://go.dev/cl/868821)\n- [https://go.dev/cl/868822](https://go.dev/cl/868822)\n- [https://go.dev/issue/82374](https://go.dev/issue/82374)\n- [https://groups.google.com/g/golang-announce/c/m-SiZ8ZdQyI](https://groups.google.com/g/golang-announce/c/m-SiZ8ZdQyI)\n\nThis data is provided by [OSV](https://osv.dev/vulnerability/GO-2026-7051) and the [Go Vulnerability Database](https://redirect.github.com/golang/vulndb) ([CC-BY 4.0](https://redirect.github.com/golang/vulndb#license)).\n</details>\n\n---\n\n### Excessive CPU usage in ReverseProxy when forwarding many trailers in net/http/httputil\n[CVE-2026-97047](https://nvd.nist.gov/vuln/detail/CVE-2026-97047) / [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052)\n\n<details>\n<summary>More information</summary>\n\n#### Details\nA malicious backend returning a very large number of trailers could cause excessive consumption in ReverseProxy, due to inefficient trailer deduplication in the net/http server. The server now handles deduplication of large numbers of trailers more efficiently.\n\n#### Severity\nUnknown\n\n#### References\n- [https://go.dev/cl/862201](https://go.dev/cl/862201)\n- [https://go.dev/cl/868107](https://go.dev/cl/868107)\n- [https://go.dev/cl/868481](https://go.dev/cl/868481)\n- [https://go.dev/cl/868821](https://go.dev/cl/868821)\n- [https://go.dev/issue/82948](https://go.dev/issue/82948)\n- [https://groups.google.com/g/golang-announce/c/m-SiZ8ZdQyI](https://groups.google.com/g/golang-announce/c/m-SiZ8ZdQyI)\n\nThis data is provided by [OSV](https://osv.dev/vulnerability/GO-2026-7052) and the [Go Vulnerability Database](https://redirect.github.com/golang/vulndb) ([CC-BY 4.0](https://redirect.github.com/golang/vulndb#license)).\n</details>\n\n---\n\n### Configuration\n\n📅 **Schedule**: (UTC)\n\n- Branch creation\n  - At any time (no schedule defined)\n- Automerge\n  - At any time (no schedule defined)\n\n🚦 **Automerge**: Disabled by config. Please merge this manually once you are satisfied.\n\n♻ **Rebasing**: Whenever PR becomes conflicted, or you tick the rebase/retry checkbox.\n\n🔕 **Ignore**: Close this PR and you won't be reminded about this update again.\n\n---\n\n - [ ] <!-- rebase-check -->If you want to rebase/retry this PR, check this box\n\n---\n\nThis PR has been generated by [Mend Renovate](https://redirect.github.com/renovatebot/renovate).\n<!--renovate-debug:eyJjcmVhdGVkSW5WZXIiOiI0My4yODguMCIsInVwZGF0ZWRJblZlciI6IjQzLjI4OC4wIiwidGFyZ2V0QnJhbmNoIjoiZGV2ZWxvcCIsImxhYmVscyI6WyJyZW5vdmF0ZS1jdmUiLCJzZWN1cml0eSJdfQ==-->\n",
+      "id": "PR_kwDODjvEJM8AAAABU8e__A",
+      "title": "contracts-bedrock: charge held deposits before the hold",
+      "author": "0xiamflux",
+      "number": 24580,
+      "body": "## Context\nA held token deposit runs the token's `transfer` before the Portal charges for its deposit gas, so any gas the token spends counts as already paid. A token could start a second deposit from that call, or, under EIP-8037, write and later clear fresh slots in the same transaction to get that gas refilled. Either way it bought deposit gas below its price.\n\nA held deposit is now charged before it is held, and a deposit that starts while another is being held reverts. Chains without a hook are unaffected. Held token deposits cost more: up to about 410k gas on a token's first hold under Amsterdam.\n\n## Tests\n- `test_erc20Deposit_stateGasRefillChargedInFull_succeeds`: a token that writes and later clears fresh slots still pays the full charge.\n- `test_erc20Deposit_depositWhileHolding_reverts`: a token that starts a deposit from its transfer reverts (two deposits paid 5.58M of 10.40M before).",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-11T06:03:17Z",
+      "createdAt": "2026-12-07T21:38:08Z",
+      "mergedAt": "2026-12-11T15:43:33Z",
+      "additions": 190,
+      "deletions": 31
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABWGIhmQ",
+      "title": "op-reth!: serve proofs-history RPCs only in enabled namespaces",
+      "author": "sebastianst",
+      "number": 24627,
+      "body": "With `--proofs-history`, op-reth serves `eth_getProof` and the proofs `debug_` methods (`debug_executePayload`, `debug_executionWitness`, `debug_proofsSyncStatus`) on every enabled HTTP, WS and IPC transport, whether or not `--http.api`/`--ws.api`/`--ipc` enables their namespace. So a node with `debug` deliberately left off still exposes expensive `debug_` methods. Now they are only served where their namespace is enabled. The auth port keeps serving `eth_getProof` from the proofs store.\n\nThe cause is reth's `TransportRpcModules::replace_configured`. It adds methods on every transport rather than replacing them. The registration moves into `OpAddOns` (`OpAddOnsBuilder::with_proofs_history`), next to the other OP registrations that already use `add_or_replace_if_module_configured`. Using `OpAddOns` meant dropping a redundant `ErrorObject: From<Eth::Error>` bound from the proofs RPC types: reth's `EthApiTypes::Error` already implies it, and the bound can't be proven for the generic `OpAddOns<N>`. paradigmxyz/reth#29174 proposes removing the misleading `replace_*` functions upstream.\n\nThe new test fails if the old registration is restored. The public proofs-history tutorial and reference now say which namespace each method needs; the Korean copies aren't updated.\n\nBREAKING CHANGE: operators of proofs-history nodes whose clients call `debug_executePayload`, `debug_executionWitness` or `debug_proofsSyncStatus` (e.g. kona-host, monitoring) must enable `debug` on the transport those clients use, e.g. `--http.api=eth,net,web3,debug`. Otherwise these methods return \"method not found\".\n\nCloses #24623\n\n🤖 *Co-created with Claude Opus 5.5*\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-11T15:25:21Z",
       "mergedAt": null,
-      "additions": 6,
-      "deletions": 6
+      "additions": 168,
+      "deletions": 51
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABR9vLFg",
+      "title": "docs: add per-chain withdrawal delays feature page (U22)",
+      "author": "sbvegan",
+      "number": 24445,
+      "body": "Upgrade 22 lets each chain set its own withdrawal delays (proof maturity, dispute game finality, `DelayedWETH` bond delay) within fixed bounds, down to roughly one-day withdrawals. The docs have only the notice's short section on this, and nothing that tells a chain operator what has to be in place before shortening a delay. This adds an explainer at `op-stack/features/per-chain-withdrawal-delays` and lists it under Features.\n\nThe page describes the feature and the bounds, then puts most of its weight on production readiness: redundant withdrawal monitoring, independent RPC providers, 24/7 paging, a pause-first response, drills, and the rules for changing a delay (no lowering with an open alert or during a pause, interop sets together). It strongly discourages shortening delays without that, and points to OP Enterprise security monitoring. It has the Upgrade 22 contingency callout at the top.\n\nIt deliberately has no step-by-step instructions for shortening a delay, and describes the `SetReviewPeriodDelays` superchain-ops template only by its checks. This follows feedback not to publish a how-to that would let a chain turn the feature on without the monitoring. It departs from the issue's \"how-to for the template\" starting point, so that scope is the first thing to confirm.\n\nPart of ethereum-optimism/solutions#1974. Needs review from mds1 for technical accuracy; open questions are `TODO(mds1)` MDX comments in the page (not rendered):\n- Page scope: feature description plus security bar, without enable instructions.\n- `DelayedWETH` default for new deployments: op-deployer's standard is 3.5 days, but the review describes 7 days today. The page avoids stating new-chain defaults until this is settled.\n- What happens if a chain's current delay is outside the bounds at upgrade time (`initialize` reverts).\n- Eligible game types (permissioned and ZK), and whether the permissioned game clock needs mention.\n- The 12-hour response-window framing.\n- Whether to publish concrete monitoring numbers (RPC quorum, lookback, heartbeat) or keep the bar qualitative.\n- The template rejects any change while paused, including raising a delay; how should the page reconcile that with \"raise the delays back while you investigate\"?\n- Keep or drop the superchain-ops paragraph, and the OP Enterprise entitlement wording (the marker uses `availability=\"offered\"`).\n\nReviews: a fresh-eyes accuracy and readability review checked the page against the contracts and op-deployer. Its four must-fix findings (who can recover bonds, the upper-bound claim for the bond delay, incomplete finalization conditions, and a pause/raise contradiction) are fixed or turned into TODOs. None of the repo's review agents match a docs-only diff. `validate-nav.ts` reports 912 orphan-page errors on unmodified `develop` as well, so it could not check the nav entry.\n\nNo effect on users until the page is published; no code changes.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-25T22:52:35Z",
+      "mergedAt": "2026-12-11T17:13:19Z",
+      "additions": 124,
+      "deletions": 0
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABVMXbIA",
+      "title": "contracts-bedrock: keep deposits counted in the block the hook is removed",
+      "author": "0xiamflux",
+      "number": 24594,
+      "body": "## Context\nWhile a hook is set, the Portal counts the deposit gas each L1 block publishes, because a held deposit buys its gas at submission but reaches L2 only when it completes. Removing the hook did not start that count. A held token deposit's completion runs the token's `transferFrom` before it publishes, so the token could remove the hook from that call, by submitting a signed ProxyAdmin owner removal, and leave the completion and every later deposit in that block uncounted. The block could then publish the max resource limit plus the completion's gas, which can exceed the L2 block gas limit.\n\nRemoving the hook now starts the count, as setting one does, so it covers the rest of that block. Chains without a hook are unaffected, and from the next block the Portal behaves as if it never had one.\n\n## Tests\n- `test_erc20Deposit_hookRemovedDuringCompletion_reverts`: a token that removes the hook and deposits the max resource limit during a completion reverts.\n- `test_removeHook_countsAlreadyPublished_succeeds`: removing the hook starts the count from the gas the block already bought.",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-08T16:52:22Z",
+      "mergedAt": "2026-12-11T19:06:24Z",
+      "additions": 109,
+      "deletions": 21
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABWFtIEg",
+      "title": "docs: recommend verifier.l1-confs=4 for op-node and op-supernode",
+      "author": "geoknee",
+      "number": 24626,
+      "body": "op-node's `--verifier.l1-confs` defaults to `0`, and op-supernode's virtual nodes inherit that default, so both derive L2 data from the L1 head and every routine L1 reorg resets derivation and rewinds the safe head. The docs recommended a confirmation depth only for sequencers (`--sequencer.l1-confs`). They now recommend `4` confirmations on every op-node and on every op-supernode virtual node (`--vn.all.verifier.l1-confs`). Operators who follow it see safe and cross-safe heads trail L1 by about 48 seconds more. Flag defaults are unchanged.\n\nThe existing `verifier.l1-confs` Info box said \"12-13 minutes (typically 10-20 blocks)\", which read as a recommended range and miscounted the blocks (12 minutes is about 60 blocks). It now gives the upper bound only.\n\nNot covered here:\n- kona-node, which also defaults `--verifier.l1-confs` to `0`.\n- The Korean pages, which the translation bot syncs.\n- The generated op-node flag table.\n\nLinks to the op-node reference point at the page rather than the `verifier.l1-confs` heading, because I couldn't confirm how Mintlify slugs a dotted heading.\n\nReviews: none of the repo's review agents cover a docs-only diff. A general docs review checked the flag names, env vars and defaults against the code. I applied its two findings: imprecise reorg wording, and the Info box. The anchor suggestion is dismissed for the reason above.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-11T14:59:23Z",
+      "mergedAt": null,
+      "additions": 45,
+      "deletions": 1
     }
   ],
   "codeChanges": {
-    "additions": 0,
-    "deletions": 0,
-    "files": 0,
-    "commitCount": 1
+    "additions": 535,
+    "deletions": 204,
+    "files": 34,
+    "commitCount": 32
   },
-  "completedItems": [],
+  "completedItems": [
+    {
+      "title": "docs: add per-chain withdrawal delays feature page (U22)",
+      "prNumber": 24445,
+      "type": "feature",
+      "body": "Upgrade 22 lets each chain set its own withdrawal delays (proof maturity, dispute game finality, `DelayedWETH` bond delay) within fixed bounds, down to roughly one-day withdrawals. The docs have only the notice's short section on this, and ",
+      "files": [
+        "docs/public-docs/docs.json",
+        "docs/public-docs/op-stack/features/per-chain-withdrawal-delays.mdx",
+        "docs/public-docs/notices/upgrade-22.mdx",
+        "docs/public-docs/snippets/op-enterprise-feature.mdx"
+      ]
+    },
+    {
+      "title": "contracts-bedrock,op-core: remove the bridge hook dev feature flag",
+      "prNumber": 24549,
+      "type": "feature",
+      "body": "## Context\n\nThe OPCM sets a bridge hook only when its container has the `BRIDGE_HOOK` dev feature, and a container refuses every dev feature on Ethereum mainnet. The release OPCM can't attach a hook to a mainnet chain. This is a post-audit ",
+      "files": [
+        ".circleci/continue/main.yml",
+        "docs/ai/devfeatures.md",
+        "op-core/devfeatures/devfeatures.go",
+        "packages/contracts-bedrock/scripts/libraries/Config.sol",
+        "packages/contracts-bedrock/snapshots/semver-lock.json",
+        "packages/contracts-bedrock/src/L1/opcm/OPContractsManagerV2.sol",
+        "packages/contracts-bedrock/src/libraries/DevFeatures.sol",
+        "packages/contracts-bedrock/test/L1/opcm/OPContractsManagerV2.t.sol",
+        "packages/contracts-bedrock/test/L2/L2DevFeatureFlags.t.sol",
+        "packages/contracts-bedrock/test/compliance/ComplianceModule.t.sol",
+        "packages/contracts-bedrock/test/opcm/DeployOPChain.t.sol",
+        "packages/contracts-bedrock/test/setup/CommonTest.sol",
+        "packages/contracts-bedrock/test/setup/ComplianceIntegrationTestInit.sol",
+        "packages/contracts-bedrock/test/setup/FeatureFlags.sol"
+      ]
+    },
+    {
+      "title": "contracts-bedrock: charge held deposits before the hold",
+      "prNumber": 24580,
+      "type": "other",
+      "body": "## Context\nA held token deposit runs the token's `transfer` before the Portal charges for its deposit gas, so any gas the token spends counts as already paid. A token could start a second deposit from that call, or, under EIP-8037, write an",
+      "files": [
+        "packages/contracts-bedrock/snapshots/semver-lock.json",
+        "packages/contracts-bedrock/snapshots/storageLayout/OptimismPortal2.json",
+        "packages/contracts-bedrock/src/L1/OptimismPortal2.sol",
+        "packages/contracts-bedrock/test/L1/OptimismPortal2.t.sol",
+        "packages/contracts-bedrock/test/integration/ComplianceDeposits.t.sol",
+        "packages/contracts-bedrock/test/mocks/CallbackERC20.sol",
+        "packages/contracts-bedrock/test/mocks/StateGasERC20.sol",
+        "docs/ai/deposit-review.md",
+        "docs/ai/gas-repricing.md",
+        "packages/contracts-bedrock/src/L1/ResourceMetering.sol",
+        "packages/contracts-bedrock/test/L1/ResourceMetering.t.sol",
+        "packages/contracts-bedrock/test/invariants/ResourceMetering.t.sol"
+      ]
+    },
+    {
+      "title": "contracts-bedrock: keep deposits counted in the block the hook is removed",
+      "prNumber": 24594,
+      "type": "other",
+      "body": "## Context\nWhile a hook is set, the Portal counts the deposit gas each L1 block publishes, because a held deposit buys its gas at submission but reaches L2 only when it completes. Removing the hook did not start that count. A held token dep",
+      "files": [
+        "packages/contracts-bedrock/snapshots/semver-lock.json",
+        "packages/contracts-bedrock/src/L1/OptimismPortal2.sol",
+        "packages/contracts-bedrock/src/L1/ResourceMetering.sol",
+        "packages/contracts-bedrock/test/L1/OptimismPortal2.t.sol",
+        "packages/contracts-bedrock/test/integration/ComplianceDeposits.t.sol",
+        "packages/contracts-bedrock/test/mocks/CallbackERC20.sol",
+        "docs/ai/gas-repricing.md"
+      ]
+    },
+    {
+      "title": "renovate: drop the repository condition",
+      "prNumber": 24625,
+      "type": "other",
+      "body": "## Summary\nRemoves the hardcoded repository condition from the Renovate workflow.\n",
+      "files": [
+        ".github/workflows/renovate.yaml"
+      ]
+    },
+    {
+      "title": "circleci: gate publishing on a CI_ACTIVE project variable",
+      "prNumber": 24624,
+      "type": "other",
+      "body": "## Summary\nCircleCI decides whether a project writes caches and publishes artifacts from a `CI_ACTIVE` project environment variable instead of a hardcoded repository slug. Projects can override the sccache bucket and identities, the kona pr",
+      "files": [
+        ".circleci/continue/main.yml",
+        ".circleci/continue/rust-ci.yml",
+        ".circleci/scripts/compute-workflow-conditions.sh",
+        ".circleci/scripts/fetch-shipped-rust-binaries.sh",
+        ".circleci/scripts/test-decision-tree.sh"
+      ]
+    }
+  ],
   "topContributors": [
     {
       "username": "Wazabie",
       "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
       "totalScore": 71.26344826322807,
       "prScore": 71.26344826322807,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "falcorocks",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
+      "totalScore": 51.54863110385034,
+      "prScore": 51.54863110385034,
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0,
@@ -50,12 +225,92 @@
       "summary": null
     },
     {
+      "username": "0xOneTony",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/112496816?u=774dc2790ed3cdafdad8d496326cd5e7b20c3c66&v=4",
+      "totalScore": 38.213414313819726,
+      "prScore": 33.51341431381972,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
       "username": "nove-renovate",
       "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
       "totalScore": 37.342701007197945,
       "prScore": 37.00270100719794,
       "issueScore": 0,
       "reviewScore": 0,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "sebastianst",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2607372?u=b72d05409d41d8654c6c8c7c174d8534297757dd&v=4",
+      "totalScore": 35.74251018540945,
+      "prScore": 35.54251018540945,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "mds1",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
+      "totalScore": 29,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 29,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "geoknee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
+      "totalScore": 16.02329520342012,
+      "prScore": 16.02329520342012,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 15,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 15,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "raffaele-oplabs",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
+      "totalScore": 10,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "Inphi",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/3516807?u=760e102e0dd9d0d8c7361293c2b6c326e5bbf61a&v=4",
+      "totalScore": 10,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 9.34,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 9,
       "commentScore": 0.33999999999999997,
       "summary": null
     },
@@ -70,6 +325,46 @@
       "summary": null
     },
     {
+      "username": "pcw109550",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/29061389?u=37a4f55d3c4ccdc2e3ec9bd138c959e03bdb695a&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xiamflux",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
+      "totalScore": 4.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "aakoshh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
+      "totalScore": 2.2,
+      "prScore": 0,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "karlb",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/144773?v=4",
+      "totalScore": 2,
+      "prScore": 0,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "opgitgovernance",
       "avatarUrl": "https://avatars.githubusercontent.com/u/188376469?u=041d7b9060b2b1b5db7f8631b82745a46744bb7f&v=4",
       "totalScore": 0.2,
@@ -78,11 +373,21 @@
       "reviewScore": 0,
       "commentScore": 0.2,
       "summary": null
+    },
+    {
+      "username": "1uba",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1837775?v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
     }
   ],
-  "newPRs": 1,
-  "mergedPRs": 0,
-  "newIssues": 0,
+  "newPRs": 5,
+  "mergedPRs": 6,
+  "newIssues": 2,
   "closedIssues": 0,
-  "activeContributors": 11
+  "activeContributors": 23
 }
