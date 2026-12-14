@@ -1,0 +1,109 @@
+{
+  "interval": {
+    "intervalStart": "2026-12-14T00:00:00.000Z",
+    "intervalEnd": "2026-12-15T00:00:00.000Z",
+    "intervalType": "day"
+  },
+  "repository": "ethereum-optimism/optimism",
+  "overview": "From 2026-12-14 to 2026-12-15, ethereum-optimism/optimism had 1 new PRs (0 merged), 1 new issues, and 4 active contributors.",
+  "topIssues": [
+    {
+      "id": "I_kwDODjvEJM8AAAABoNVtQA",
+      "title": "op-conductor: flashblocks WebSocket server disconnects every client every 30 seconds",
+      "author": "ihooni",
+      "number": 24632,
+      "repository": "ethereum-optimism/optimism",
+      "body": "**Bug Description**\n\nop-conductor's flashblocks WebSocket server (`--websocket.server-port`, path `/ws`) disconnects every connected client about every 30 seconds.\n\n`readPump` reads from each client with a 30s timeout and keeps reading when the timeout fires ([`op-conductor/rpc/ws/server.go#L235-L244`](https://github.com/ethereum-optimism/optimism/blob/167f6701be3ef3d4539e3d92870c945778751080/op-conductor/rpc/ws/server.go#L235-L244)). But coder/websocket closes the connection when the context passed to `Read` expires ([conn.go](https://github.com/coder/websocket/blob/v1.8.13/conn.go#L39-L42), coder/websocket#242). Clients of this endpoint only receive and never send data messages, and ping frames don't end a `Read`, so the timeout always fires and the connection is dropped. The client then reconnects, and it misses the flashblocks that the leader broadcasts in the meantime.\n\n#19134 reported the same problem and proposed a fix, but it was closed as stale without a review.\n\n**Steps to Reproduce**\n\n1. Run op-conductor with `--rollup-boost.enabled`, `--rollupboost.ws-url` and `--websocket.server-port`.\n2. Connect a client to `/ws` that answers pings but never sends a data message, for example flashblocks-websocket-proxy with `--upstream-ws` pointing at the conductor.\n3. The client is disconnected 30 seconds after it connects, and again 30 seconds after each reconnect.\n\n**Expected behavior**\n\nA client that only receives stays connected for as long as it answers pings.\n\n**Environment Information:**\n\n- Operating System: Linux (containers on Kubernetes), amd64\n- Package Version: op-conductor v0.9.6 (coder/websocket v1.8.13); `op-conductor/rpc/ws/server.go` is unchanged on `develop`\n\n**Configurations:**\n\n```\n--rollup-boost.enabled\n--rollupboost.ws-url=ws://<rollup-boost>:8552\n--websocket.server-port=8546\n```\n\nTopology: 3 sequencers, each with op-conductor. Six flashblocks-websocket-proxy instances (3 for public subscribers, 3 for internal op-reth RPC nodes) subscribe to `/ws` on all three conductors.\n\n**Logs:**\n\nflashblocks-websocket-proxy. Over 15 minutes, all 9 proxy-to-conductor connections reconnected every 30.26–30.76s:\n\n```\nERROR flashblocks_websocket_proxy::subscriber: upstream websocket error uri=\"ws://<chain>-sequencer-conductor-2:8546/ws\" error=\"WebSocket protocol error: Connection reset without closing handshake\"\nWARN  flashblocks_websocket_proxy::subscriber: reconnecting uri=\"ws://<chain>-sequencer-conductor-2:8546/ws\" seconds=0\n```\n\nop-conductor (one instance). Each line appears 175 times in 15 minutes, once per client every ~30.5s:\n\n```\nlvl=info msg=\"WebSocket read pump exited, client unregistered\"\nlvl=info msg=\"WebSocket client connected\"\n```\n\n**Additional context**\n\n- The interval is the 30s read timeout plus the proxy's reconnect backoff (0.25–0.75s). With 200ms flashblocks, each reconnect to the leader loses 1–4 flashblocks.\n- Removing the timeout alone is not enough. `Conn.Ping` does not close the connection when the pong times out, so `writePump` exits but the client stays registered. Today the read timeout is what eventually removes such a client.\n",
+      "createdAt": "2026-12-14T05:46:26Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    }
+  ],
+  "topPRs": [
+    {
+      "id": "PR_kwDODjvEJM8AAAABRoVYgg",
+      "title": "op-reth,kona-node: expose minimal embedded consensus integration",
+      "author": "joshklop",
+      "number": 24407,
+      "body": "Allows op-reth and downstream binaries such as Premium to run embedded Kona through the experimental `--rollup.consensus.*` flags. This ports the feature from #23826 onto develop and exposes a shared consensus runner while retaining the existing concrete node launch API.\n\nExecution starts before consensus; either component finishing ends the combined run. Operators supply the Engine API endpoint and JWT. Devstack can select the combined process with `DEVSTACK_L2CL_KIND=op-reth`.\n\nBefore rebasing, targeted Rust Clippy/docs, 142 Rust tests, devstack package tests, and live embedded block-production smoke tests passed. The affected acceptance packages compiled. Tests requiring independent EL/CL shutdown skip only in embedded mode; replacement engine-behavior and combined-restart tests are being developed on a separate, unpushed branch and are not included here. There is no embedded-mode CI job yet.\n\nRust and Go source reviews found no blocking issues. Full-workspace Rust lint was not rerun; full Go lint and the post-rebase devstack package tests pass. Draft for design review.\n\nDownstream Premium draft: https://github.com/ethereum-optimism/optimism-premium/pull/532.\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-24T18:36:05Z",
+      "mergedAt": null,
+      "additions": 633,
+      "deletions": 85
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABRTSuAw",
+      "title": "op-node: check engine responses in FindL2Heads and CommitBlock, release the event loop on a panic",
+      "author": "sebastianst",
+      "number": 24363,
+      "body": "Three places where op-node acted on an unexpected response of its execution engine, or left the driver stuck after one.\n\n- **`FindL2Heads`** walks back from the unsafe head by parent hash and stops at the finalized block number. The engine client doesn't verify block hashes, and the walk didn't check the number of a parent block, so a parent with a wrong number could make it miss the finalized block. Such a block can't come from a working engine and a repeated reset reads it again, so op-node now stops with a critical error that names the two blocks.\n- **`CommitBlock`** (`opstack_commitBlock`) made the block the unsafe head for every `engine_newPayload` status other than `INVALID` and `INVALID_BLOCK_HASH`: also for `SYNCING`, `ACCEPTED` and an unknown status. It now returns a temporary build error for `SYNCING` and `ACCEPTED` and the generic build error for an unknown status, and the unsafe head stays.\n- **`BlockRefWithStatus`** holds the driver event loop during an L2 block lookup and released it only after the lookup returned. A panic in the lookup is recovered by the RPC server, which left the event loop blocked for good. The release is now deferred.\n\nThe other consistency checks in `FindL2Heads` (L1 origin and sequence number of a parent, wrong chain) keep their behaviour: the reset is retried.\n\n🤖 *Co-created with Claude Fable 5.2*\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-23T15:32:05Z",
+      "mergedAt": null,
+      "additions": 195,
+      "deletions": 6
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABRTK2OQ",
+      "title": "kona-providers-alloy: bound beacon API requests in time and size",
+      "author": "sebastianst",
+      "number": 24360,
+      "body": "kona-node's beacon client (`OnlineBeaconClient`) had no request timeout, read response bodies without a size limit, and computed a KZG commitment for every returned blob before comparing the count with the request. A beacon endpoint that accepts the connection and never answers kept the node from starting (`OnlineBlobProvider::init`) or stalled derivation, and with it the engine actor. A large body or extra blobs cost memory or CPU.\n\nNow:\n- Each beacon request has a 30 s deadline, as op-node's beacon HTTP client has (`op-service/client/http.go`).\n- A blobs response may be at most the JSON size of the requested blobs plus 1 MiB; spec and genesis responses 1 MiB. A larger body fails with `ResponseTooLarge`.\n- A response with more blobs than requested fails with `TooManyBlobs` before any KZG work. op-node requires the exact count. Fewer blobs still fail with `BlobNotFound`.\n\nThe new errors map to `BlobProviderError::Backend`, so derivation retries them. The change also applies to kona-host, which uses the same client.\n\n🤖 *Co-created with Claude Opus 5.5*\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-23T15:24:12Z",
+      "mergedAt": null,
+      "additions": 132,
+      "deletions": 10
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABRTRcFQ",
+      "title": "op-node: bound the L1 receipts prefetch, handle a missing connection gater in DisconnectPeer",
+      "author": "sebastianst",
+      "number": 24362,
+      "body": "Two fixes for op-node behaviour that a misbehaving peer or an unusual setup exposes.\n\n- **L1 receipts prefetch (sequencer):** each new L1 head started a goroutine that fetches the receipts of the block, without a deadline. An L1 source that sends heads faster than the fetches complete made the goroutines pile up until the node ran out of memory, and they compete with derivation for the request limit of the L1 client. Now one prefetch runs at a time, a head that arrives meanwhile is skipped, and a prefetch ends after 10 seconds. The sequencer fetches the receipts itself when it needs them, so a skipped prefetch only costs the warm cache.\n- **`opp2p_disconnectPeer`:** on a node without a connection gater the call closed the connection and then failed with a nil pointer dereference. It still lifts a ban of the peer when there is a gater, which is the behaviour #9763 added on purpose.\n\n🤖 *Co-created with Claude Fable 5.2*\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-23T15:30:47Z",
+      "mergedAt": null,
+      "additions": 129,
+      "deletions": 11
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABRT_RSA",
+      "title": "op-reth: bound flashblock message size and pending sequence length",
+      "author": "sebastianst",
+      "number": 24372,
+      "body": "A flashblocks source (`--flashblocks-url`) could make op-reth hold unbounded memory:\n\n- A brotli-compressed message was decompressed without an output limit; a ~1.6 KB message inflates to 1 GiB on the async runtime. Decompression now fails past 64 MiB, the same limit the websocket already applies to a message as received (now set explicitly on the connection, so the two can't drift apart).\n- A pending sequence accepted follow-up flashblocks with any index, so a source that never sends the next index 0 grew it without bound, each insert triggering another build. Follow-ups above index 255 are now ignored.\n\nNo effect on a well-behaved source.\n\nNot done: a byte budget per pending sequence. The decoded flashblock's size isn't known after decoding, and a budget over transaction bytes alone would leave `metadata` (receipts, balances) uncounted. Memory per sequence is now bounded by index cap × message cap, like the other flashblock buffers (completed-sequence cache, broadcast channels), which are bounded by count × message cap.\n\n🤖 *Co-created with Claude Opus 5.5*\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-23T16:16:29Z",
+      "mergedAt": null,
+      "additions": 83,
+      "deletions": 8
+    }
+  ],
+  "codeChanges": {
+    "additions": 0,
+    "deletions": 0,
+    "files": 0,
+    "commitCount": 1
+  },
+  "completedItems": [],
+  "topContributors": [
+    {
+      "username": "ihooni",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/37792049?u=5d5dfa80bc54fd29248ecec7b4a6d259f56450c1&v=4",
+      "totalScore": 15.164347296253508,
+      "prScore": 13.164347296253508,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    }
+  ],
+  "newPRs": 1,
+  "mergedPRs": 0,
+  "newIssues": 1,
+  "closedIssues": 0,
+  "activeContributors": 4
+}
