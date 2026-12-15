@@ -1,0 +1,179 @@
+{
+  "interval": {
+    "intervalStart": "2026-12-15T00:00:00.000Z",
+    "intervalEnd": "2026-12-16T00:00:00.000Z",
+    "intervalType": "day"
+  },
+  "repository": "ethereum-optimism/optimism",
+  "overview": "From 2026-12-15 to 2026-12-16, ethereum-optimism/optimism had 2 new PRs (0 merged), 1 new issues, and 12 active contributors.",
+  "topIssues": [
+    {
+      "id": "I_kwDODjvEJM8AAAABoo61rA",
+      "title": "kona-node: an unreadable --l2.jwt-secret file is silently replaced by another secret",
+      "author": "Olexandr88",
+      "number": 24640,
+      "repository": "ethereum-optimism/optimism",
+      "body": "`NodeCommand::l2_jwt_secret` (`rust/kona/bin/node/src/commands/node/command.rs`) reads the file passed with `--l2.jwt-secret` only if the read succeeds. If the path is wrong or unreadable, it silently uses `--l2.jwt-secret-encoded` if set, and otherwise generates a random secret and writes it to `./l2_jwt.hex`. The node then fails engine authentication with a hint that points at `jwt.hex`, not the real problem. The flag's help text says the value \"MUST be a valid path\", and op-node (`op-service/rpc/jwt.go`, `ObtainJWTSecret`) returns an error naming the path in this case.\n\n`default_jwt_secret` has related problems:\n\n- Any read error, not only \"file not found\", leads to a new secret overwriting the file.\n- If the file cannot be created, the error is dropped and the node runs with a secret it never saved.\n- The new file gets the default permissions (usually 0644, so any local user can read it). op-node writes the file with 0o600.\n- The log hint and the kona-node operator docs name the default file `jwt.hex`, but the code uses `l2_jwt.hex`.\n\n**Steps to reproduce:** run `kona-node node ... --l2.jwt-secret /does/not/exist`. The node starts, creates `./l2_jwt.hex`, and then fails JWT authentication against the execution client.\n\n**Proposed fix:** make an unreadable or invalid `--l2.jwt-secret` file a startup error. Generate the default file only when it does not exist, create it with `create_new` and mode 0o600, and fix the file name in the hint and the docs. I have a patch with tests ready and can open a PR.",
+      "createdAt": "2026-12-15T08:54:17Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    }
+  ],
+  "topPRs": [
+    {
+      "id": "PR_kwDODjvEJM8AAAABR2kBfw",
+      "title": "op-node,kona,op-acceptance-tests: add a derivation parity suite",
+      "author": "nonsense",
+      "number": 24428,
+      "body": "kona-node is replacing op-node, and on some L1 data the two clients derive different safe chains, or one halts where the other continues. The data in question is batches, deposit and system config logs, and L1 block headers, plus the L2 blocks a node reads back on a reset. Until now these differences were known only from issue reports, with nothing to show which are still live. This PR adds a suite that gives both clients the same input, compares what each derives from it, and pins every difference it finds. A fix to either client then fails a test until the difference is taken off the list. `just derivation-parity-report` in `rust/kona/tests` prints how many cases each layer runs and every difference that remains.\n\nThere is no effect on users: the PR adds tests, test helpers and a local recipe. No client code changes.\n\nToday the suite runs 130 cases: 78 agree and 52 differ, in 20 distinct ways.\n\n<details><summary>The 20 differences</summary>\n\n| Difference | Cases | Layers |\n|---|---:|---|\n| Span batch fee fields above 128 bits: kona keeps only the low 128 bits, op-node keeps the full value | 10 | vectors, proof, node |\n| Span batch that fails span-batch derivation: kona drops the rest of its channel, op-node drops only that batch | 6 | vectors, proof |\n| Brotli channel with a format error: kona discards the batches decoded before the error, op-node keeps them | 5 | vectors, proof |\n| Span batch before Delta: kona passes it on for batch validation to drop, op-node drops it in the channel reader | 1 | vectors |\n| L1-info blob base fee: kona uses built-in Cancun, Prague and Osaka blob parameters, op-node reads them from the L1 chain config | 3 | vectors |\n| Pectra blob schedule override: kona drops it once L1 activates Osaka or a BPO fork, op-node applies it whatever L1 fork is active | 1 | vectors |\n| Invalid Ecotone fee scalar in the system config: kona builds the L1-info deposit, op-node halts derivation | 2 | vectors |\n| L1-info calldata in another fork's layout: kona decodes it, op-node rejects it | 6 | vectors |\n| L1-info calldata with non-zero padding: kona ignores the padding, op-node rejects it | 3 | vectors |\n| L1-info base fee above 64 bits or blob base fee above 128 bits: kona keeps only the low bits, op-node keeps the full value | 3 | vectors |\n| TransactionDeposited data with non-zero padding: kona halts derivation, op-node accepts the deposit | 1 | vectors |\n| TransactionDeposited data with an extra word after the opaque data: kona accepts the deposit, op-node halts derivation | 1 | vectors |\n| TransactionDeposited from or to topic with non-zero padding: kona halts derivation, op-node accepts the deposit | 2 | vectors |\n| EIP-1559 params update with a zero denominator or elasticity: kona applies it, op-node rejects it | 2 | vectors |\n| EIP-1559 params update with non-zero padding: kona rejects it, op-node applies it | 1 | vectors |\n| ConfigUpdate log with more than three topics: kona applies it, op-node rejects it | 1 | vectors |\n| ConfigUpdate type with non-zero high bytes: kona reads the low bytes and applies it, op-node rejects it | 1 | vectors |\n| Pre-Holocene L2 block with non-empty extraData: kona rebuilds its system config, op-node rejects the block | 1 | vectors |\n| Holocene activating in the same L1 block as an earlier fork: kona switches to the Holocene derivation stages, op-node keeps the pre-Holocene stages | 1 | proof |\n| A derived payload the engine rejects near Holocene activation: kona retries the rejected payload, op-node replaces it with a deposits-only block | 1 | node |\n\n</details>\n\nThe suite pins today's behaviour and takes no side. Where the spec decides which client is right, the fix belongs to that client. Where the spec is silent, it needs a ruling first.\n\nThe suite has three layers, and each compares a different output.\n\n**Vectors** call one derivation step directly, in each client. op-node writes each case's input and its own output to `rust/kona/crates/protocol/derive/testdata/parity_vectors.json`. kona-derive's `parity` test runs the same inputs and compares its output with op-node's. This layer finds the exact function that differs. It covers six steps:\n\n| Step | Input | Output compared |\n|---|---|---|\n| Channel reader | One channel's bytes, as the channel bank hands them on, and the L1 origin's timestamp | The batches read from the channel, in order and field by field, and whether reading stops with an error |\n| L1-info deposit | The system config, sequence number, L1 origin header, L2 block timestamp and L1 chain config | The encoded L1-info deposit transaction, or an error |\n| L1-info decoding | The calldata of an L2 block's L1-info deposit, and the block's timestamp | The decoded fields, encoded again in the layout they were decoded from, or an error |\n| Deposit log | A `TransactionDeposited` log, with its block hash and log index | The encoded deposit transaction, or an error |\n| System config log | A system config, an L1 block timestamp, and a successful L1 receipt with one log | The system config after the receipt is applied |\n| System config from an L2 block | An L2 block's number, timestamp, gas limit, extraData and L1-info deposit | The system config rebuilt from the block, as on a pipeline reset, or an error |\n\nEach input also names the rollup config to use. The file stores each config once.\n\n**Proof:** the input is crafted batch data posted to L1 in an action test, such as a span batch that raises a transaction's fee above 128 bits. op-node derives a safe chain from it in process. The output is kona-client's verdict on two claims for the L2 block at which the clients diverge. One is op-node's output root. The other is the claim for the chain kona derives: its output root, or the claim that the block cannot be derived.\n\n**Node:** op-node and kona-node run side by side in devstack and derive from the same L1. The input is the batches posted there: the honest batcher's in the control test, crafted ones in the others. The output is the safe head each node records for an L1 block, read through `optimism_safeHeadAtL1Block`. The control test compares the two nodes' whole safe head databases. This is the only layer that reaches kona-node's engine, which kona-client does not run.\n\nPoints the diff does not make obvious:\n- A system config output is compared by the values derivation reads, not by how the config stores them, so that two layouts with the same values do not count as a difference. Those values are the batcher address, overhead, scalar, gas limit, EIP-1559 parameters, operator fee, minimum base fee and DA footprint gas scalar. A zero DA footprint gas scalar is read as its default. L1-info decoding compares the encoded fields rather than the calldata for the same reason.\n- The Go vector test builds every case's input again and checks it against the committed file. It then runs op-node on the committed inputs and checks its outputs. The input check skips a channel case's channel bytes, so a compressor upgrade does not fail it.\n- kona's output on each vector case that differs is pinned too, in `parity_kona_differences.json`. A change in *how* kona differs therefore also fails, until its description is updated.\n- A crafted proof case also checks that kona-client accepts the claim of the chain kona derives. kona-host rejects any claim when the client errors, so the rejection of op-node's claim alone does not prove the chains differ.\n- Each crafted case has a control that differs only by the crafted change.\n- The node-layer tests start both clients themselves. They therefore skip under `DEVSTACK_L2CL_KIND=kona-node`, where they would only repeat the op-node job.\n\nReview:\n- `go-code-reviewer` (twice), `rust-code-reviewer` and `ci-config-reviewer` ran. Their findings are fixed, except those below.\n- The derivation, deposit, SP1 cost and safe-head-database reviewers are not run: the diff changes no client behaviour, and adds no dependency to a guest crate.\n- The security review is still owed before this leaves draft.\n\nDeferred, as follow-ups that change code or CI outside this PR:\n- **Duplicate batch-posting step:** `dsl.PostBatches` duplicates the batch-posting helper of the SDM acceptance tests, which could wrap it.\n- **Copied setup:** the side-by-side system setup is copied from `safedb_parity`, and could become a preset.\n- **CI routing gap:** CI runs the proof layer only when `rust/` or `op-e2e/` changes. A PR that changes only op-node's side of a difference therefore merges green, and fails on develop. The docs now say to run the recipe for such a change. Routing `op-node/rollup/` changes to the rust e2e jobs is a separate CI change.\n\nNot covered by a case yet:\n- a channel flush reaching the channel assembler (no known way to trigger it);\n- the stage origin after a reset to a pre-Holocene base near genesis;\n- a batcher signature that cannot be recovered, when the batcher address is zero;\n- the reset walk-back channel timeout across Granite (op-node's side needs a reset, so this belongs in the node layer).\n\nLocal runs: the vectors and the Go and Rust unit tests ran on this branch. The proof and node layers passed locally, but on `op-reth-test-engine`, `kona-node` and `op-reth` binaries built from other branches, because there was no disk space to build them here. This PR's CI is their first run on binaries built from this branch.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-25T14:13:53Z",
+      "mergedAt": null,
+      "additions": 5909,
+      "deletions": 0
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABXBUPGQ",
+      "title": "kona-node!: fail on an unreadable --l2.jwt-secret file",
+      "author": "Olexandr88",
+      "number": 24641,
+      "body": "kona-node no longer replaces a `--l2.jwt-secret` file that it cannot read or parse with another secret. Before this change, a wrong path made the node quietly use `--l2.jwt-secret-encoded`, or generate a random secret in `./l2_jwt.hex`. The execution client then rejected that secret, and the log hint pointed at the wrong file (`jwt.hex`). The node now exits at startup with an error that names the path, as op-node's `ObtainJWTSecret` does.\n\nWhen no flag is set, the default `l2_jwt.hex` is generated only if it does not exist. The file is created with `create_new` and mode 0o600, matching op-node. Other read errors and invalid contents are returned instead of being overwritten, and a failed write is no longer ignored. The log hint and the kona-node binary docs now name `l2_jwt.hex`.\n\nBREAKING CHANGE: operators who pass `--l2.jwt-secret` (`KONA_NODE_L2_ENGINE_AUTH`) with a path that does not exist or is not readable now get a startup error. Previously the node fell back to `--l2.jwt-secret-encoded` or a generated secret. To migrate, point the flag at the file the execution client uses, or remove it and use `--l2.jwt-secret-encoded`.\n\nCloses #24640",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-15T09:04:49Z",
+      "mergedAt": null,
+      "additions": 170,
+      "deletions": 31
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABONPitA",
+      "title": "op-reth: bound flashblocks brotli decompression and enable TLS",
+      "author": "teddyknox",
+      "number": 24043,
+      "body": "op-reth decompresses each brotli message from the `--flashblocks-url` websocket feed into an unbounded buffer. A 3 KB message that inflates to 2 GiB drives the decoder to 4.3 GB of resident memory, so a hostile feed, or anyone who can alter an unencrypted one, can exhaust a node's memory. The decoder now stops at 64 MiB of output and rejects the non-standard large-window format, whose streams can make it allocate up to 1 GiB before it writes any output.\n\nA build that selects only the op-reth package, such as the docker-bake image, also compiled the websocket client without TLS, so every `wss://` feed URL failed with \"TLS support not compiled in\". The crate now enables TLS itself. Builds that include kona-node already had it through feature unification, and `Cargo.lock` does not change.\n\n**Effect on operators.** Valid feeds behave as before: messages up to 64 MiB decode at every standard brotli window size, and the websocket message limit keeps its previous value. A message that inflates past 64 MiB, or that uses the large-window format, now produces a decode error for that message, and the stream continues. `wss://` feeds now work in the standalone image.\n\n**For the reviewer.** The TLS commit message says `cargo build --bin op-reth` and `just build-op-reth` had no TLS. That holds only for package-scoped builds; from `rust/` those commands select the default members and already unified the feature. The public Base flashblocks feeds sent only pings when tested, so the decode path was exercised against a local websocket server, not live traffic.\n\n**Reviews.** The Rust review found nothing blocking. Two of its nits are applied in the third commit, which was not reviewed again: the comment now says that `brotli::Decompressor` offers no strict constructor, and the function doc states that the output buffer can reserve about twice the limit. Two are dismissed, and the author confirmed both: `test_decompress_brotli_rejects_empty_input` also passes without this change, and stays as a check of the new function's empty-input path; no offline test covers the TLS feature, because that needs a local TLS server.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-10T20:28:44Z",
+      "mergedAt": null,
+      "additions": 131,
+      "deletions": 11
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABONDjgg",
+      "title": "kona-protocol,op-node: reject large-window brotli channels",
+      "author": "teddyknox",
+      "number": 24042,
+      "body": "kona decodes brotli channels in the non-standard large-window format, which RFC 7932 marks invalid and op-node rejects. From such a channel kona derives batches and op-node derives none, so the two clients can derive different chains from the same L1 data. A large-window stream can also declare a window larger than kona's fixed decoder pool, and the decoder's allocator then panics. kona now rejects the format at the stream header and drops the channel, as op-node does.\n\n**Effect.** Standard brotli channels are unaffected, and op-batcher's encoder cannot produce the large-window format, so no honest channel changes. The change reaches kona-node, the kona-client prestates and the SP1 range program, so it needs new prestates and verification keys. op-node only gains a test that pins its existing behaviour with the same vector.\n\n**Why this can land on its own.** #21793 says a stricter kona decoder should wait for strict channel decompression, because op-node can keep partial batches from a malformed channel. That does not apply here. op-node rejects a large-window stream at its first byte, before any output, so there are no partial batches for kona to lose. Over a corpus of 246,310 streams from both encoders, with truncations and single-bit flips, kona's result changes only for large-window inputs, and both clients now reject all 32,754 of those with no output.\n\nRelated: #21793. This is the same class of difference, from a cause that issue does not list.\n\n**Reviews.** The derivation-batch, SP1 proof-cost, Rust and Go reviews found nothing blocking. Their nits are applied in the second commit, which was not reviewed again: the Rust test now matches `BrotliResult::ResultFailure` exactly, and the Go test says why it matches `WINDOW_BITS`. The first commit's message says \"31-byte vector\"; the channel vector that both suites share is 32 bytes.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-10T20:14:08Z",
+      "mergedAt": null,
+      "additions": 66,
+      "deletions": 1
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABXFnHAw",
+      "title": "ci: support authenticated registry pulls in fetch-shipped-rust-binaries",
+      "author": "falcorocks",
+      "number": 24642,
+      "body": "## Summary\n`fetch-shipped-rust-binaries.sh` can pull from a registry set via `IMAGES_REGISTRY_OVERRIDE`, but only anonymously. When `IMAGES_REGISTRY_SERVICE_ACCOUNT` is set, the script now exchanges the CircleCI OIDC token through Workload Identity Federation, impersonates that service account, and logs crane in to the registry, refreshing the token during the wait loop. The `shipped-rust-binaries` job gets the `sccache-gcs-optimism` context for the WIF pool variables. Unset, behavior is unchanged.\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-15T13:32:49Z",
+      "mergedAt": null,
+      "additions": 35,
+      "deletions": 0
+    }
+  ],
+  "codeChanges": {
+    "additions": 0,
+    "deletions": 0,
+    "files": 0,
+    "commitCount": 2
+  },
+  "completedItems": [],
+  "topContributors": [
+    {
+      "username": "0xarktos",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
+      "totalScore": 67.23493137336007,
+      "prScore": 40.23493137336006,
+      "issueScore": 0,
+      "reviewScore": 27,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xOneTony",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/112496816?u=774dc2790ed3cdafdad8d496326cd5e7b20c3c66&v=4",
+      "totalScore": 27.61994374497971,
+      "prScore": 13.619943744979711,
+      "issueScore": 0,
+      "reviewScore": 14,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "Olexandr88",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/93856062?u=4cbc57455fe9dcbbc3f673ab2be9d168bf79644a&v=4",
+      "totalScore": 19.791267697401207,
+      "prScore": 17.791267697401207,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "falcorocks",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/14293929?u=61bb02f7fad7925839e19741abf389390f834471&v=4",
+      "totalScore": 9.09551893845611,
+      "prScore": 9.09551893845611,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "wwared",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/541936?u=5b432db84a72d2bf12343f33b9047ca46679ec8c&v=4",
+      "totalScore": 5.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "raffaele-oplabs",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/151576068?u=68d11345b93e7988c446a71c08f3f47dafe02379&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "InoMurko",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2582555?u=c2d86567e4b989e4430764fd60495e5527d63af6&v=4",
+      "totalScore": 4.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0,
+      "summary": null
+    }
+  ],
+  "newPRs": 2,
+  "mergedPRs": 0,
+  "newIssues": 1,
+  "closedIssues": 0,
+  "activeContributors": 12
+}
