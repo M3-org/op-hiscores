@@ -5,8 +5,32 @@
     "intervalType": "week"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-12-13 to 2026-12-20, ethereum-optimism/optimism had 11 new PRs (0 merged), 2 new issues, and 25 active contributors.",
+  "overview": "From 2026-12-13 to 2026-12-20, ethereum-optimism/optimism had 15 new PRs (0 merged), 2 new issues, and 33 active contributors.",
   "topIssues": [
+    {
+      "id": "I_kwDODjvEJM8AAAABbPxntQ",
+      "title": "Add tooling and runbook update for sync ETH pause",
+      "author": "karlfloersch",
+      "number": 23805,
+      "repository": "ethereum-optimism/optimism",
+      "body": "",
+      "createdAt": "2026-10-30T16:59:56Z",
+      "closedAt": "2026-12-15T22:57:03Z",
+      "state": "CLOSED",
+      "commentCount": 1
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABkHzmAA",
+      "title": "fault-proof: ecrecover precompile oracle result depends on L1 state under EIP-8151 (considered for Hegotá)",
+      "author": "Mannan-Goyal",
+      "number": 24500,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Problem\n\nThe fault proof program accelerates `ecrecover` through the precompile oracle: the kona client hints `0x01 ‖ gas 3000 ‖ input` and reads the matching type-6 key. kona-host computes the answer with revm and takes no L1 state (`rust/kona/bin/host/src/eth/precompiles.rs:56-74`). `MIPS64.step` reads whatever `PreimageOracle.loadPrecompilePreimagePart` stored (`PreimageOracle.sol:402-472`). That function is `external` with no access check, `staticcall`s L1's precompile and overwrites any earlier stored answer, so anyone can reload a key at any time.\n\nWith today's 0x01 a reload stores the same 33 bytes. EIP-8151 (Draft, Considered for Inclusion for Hegotá, not scheduled) makes 0x01 return empty output when the recovered account holds code other than a 7702 delegation indicator. EIP-8298 `SETCODEFROM` (also Considered for Inclusion) lets an EOA adopt such code, and the adoption cannot be undone.\n\n**The bug**: with both on L1, anyone can make the stored answer for an L2 `ecrecover` call differ from kona-host's.\n\n- After the recovered account adopts code, a reload by any account replaces the 33-byte answer (`01` + the address left-padded to 32 bytes) with 1 byte (status 1, no output). `preimagePartOk` stays true and the honest side can't restore the address. If the code comes first, the first load already stores 1 byte.\n- The account doesn't have to be the attacker's: a tuple built from an account's public key alone recovers to that account.\n- The client reads the length prefix first (`rust/kona/crates/proof/preimage/src/oracle.rs:26-35`), so from one constructed pre-state at that read, the deployed MIPS64 returns two post-states: length prefix 33 with the host's answer, 1 after the reload. Cannon's Go VM gives the same pre-state hash and the same two post-states.\n- op-challenger doesn't repair it: `preimagePartOk(key, 0)` is true, so `FaultResponder.PerformAction` sends only the step; the upload it would send carries only the input and leaves 1 byte stored.\n\nNone of this can be exploited on today's L1: it needs a future L1 fork that ships EIP-8151 and, in practice, EIP-8298 (without it, an account with code and a known public key needs an address collision, about 2^80 work).\n\n## What the PoC shows\n\nAnvil fork of Ethereum mainnet at block 26,528,432 (Osaka rules), against OP Mainnet's deployed contracts: PreimageOracle `0x1E1d73536A081Ef2F355d29794547a9770Aeb1E0` (1.1.5), MIPS64 `0xaCc005DCd857B401e4732E6F7837135A22825cfA` (1.10.1) and SuperFaultDisputeGame 0.8.0 (game type 9):\n\n- Both sides follow op-challenger's move rule (reimplemented in the test from `solver.go`; op-challenger itself doesn't run). The attacker creates a game for a forged super root; the bisection ends on the read; the signer adopts code and the attacker reloads; its step against the honest leaf succeeds and the game resolves `DEFENDER_WINS`. With no Guardian action, a withdrawal committed to that root moves OP Mainnet's whole ETHLockbox balance (188,529.587 ETH) about 7 days after the game is created.\n- The suite's 12 tests also pass with `CHAIN=ink` and `CHAIN=unichain`, and their lockboxes (22,862.507 and 18,437.357 ETH) are emptied. Soneium isn't affected: its respected game type is the permissioned type 5.\n- Controls (the signer keeps only its 7702 indicator; today's 0x01): the oracle keeps 33 bytes, the attacker's step reverts `ValidStep()` and the game ends `CHALLENGER_WINS`.\n- The main test beats op-challenger's rule, not every honest strategy: an honest side that also posts the final state of a run with the 1-byte answer as a second execution root wins against that test's timing. An attacker that paces the game, reloading only after the honest side's clock against the split-depth claim has run out, beat all 4 honest timings tried; in those runs the withdrawal finalized 13.0 days or more after the game was created.\n- op-dispute-mon is expected to flag the game (from its source and its own `DefenderWonGame_Disagree` unit test; not run against this game).\n- In separate tests, a Guardian blacklist or retirement before finalization blocks the payout; a pause only delays it until the pause expires (7,884,000 s, about 91 days).\n\nSimulated: the EIP-8151 rule runs in a mock contract (Foundry can't replace 0x01; on 18 inputs the mock matches EELS and go-ethereum), code adoption is `vm.etch`, the VM state at the read is constructed, and intermediate claims are placeholders.\n\n## Fix directions\n\nBoth untested; either has to be live before L1 activates EIP-8151.\n\n1. **Oracle side:** a new PreimageOracle whose `loadPrecompilePreimagePart` answers `_precompile == 0x01` with a stateless secp256k1 recovery instead of calling L1's 0x01. The key and the program don't change, so the absolute prestate stays. The oracle isn't a proxy and MIPS64's `ORACLE` is `immutable` (`MIPS64.sol:73`), so this needs a new oracle and a new MIPS64; on each chain only the VM argument passed to `DisputeGameFactory.setImplementation` changes. The recovery should match revm byte for byte, including on malformed input, and should revert on too little gas rather than store a failure.\n2. **kona-client side:** stop accelerating `ecrecover` in kona-client and recover inside the VM. This needs a new absolute prestate, set through the same `setImplementation` arguments on each chain.\n\nNot enough on their own: a client-side fallback on empty output (the traces still split at the length-prefix read, 33 vs 1), and first-write-wins oracle storage (the account can adopt code before the L2 transaction exists, so every load stores 1 byte).\n\n## Reproduce\n\nOne git patch against `754543da0ed4c4d64707ec6f9f1671ca59653bfe` (paths and line numbers above are at that commit): https://gist.github.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e (about 1.6 MB, sha256 `72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb`). Needs Foundry v1.10.1 and an Ethereum mainnet archive RPC; the tests run on a local fork and send nothing to a real network.\n\n```\ngit init optimism && cd optimism\ngit remote add origin https://github.com/ethereum-optimism/optimism.git\ngit fetch --depth 1 origin 754543da0ed4c4d64707ec6f9f1671ca59653bfe && git checkout FETCH_HEAD\ncurl -L -o op8151-poc.patch 'https://gist.githubusercontent.com/Mannan-Goyal/cadb0033196884c58e54a923ec57ee1e/raw/9ba62ae07b4f515b012fa1d2d678e513377e29b0/op8151-poc.patch'\nshasum -a 256 op8151-poc.patch   # 72d415681848fdf6f6a22b18fbbe1cf4c6d41879798a5a8ea85594360f8567eb\ngit apply op8151-poc.patch && cd op8151-poc\nMAINNET_RPC=<archive RPC> ./run-poc.sh    # 12 tests, about a minute; CHAIN=ink or CHAIN=unichain for the other two\n```\n\n`OPTIMISM_DIR=<this checkout> MAINNET_RPC=<archive RPC> WORK=<scratch dir> offchain/run-offchain.sh` (also needs Rust 1.99.1, Go ≥ 1.26 and jq) checks kona-host's value, the Cannon Go VM step, op-challenger's `PerformAction` and the op-dispute-mon unit test.\n\n## References\n\n- bbjubjub on the EIP-8151 Ethereum Magicians thread: [#4](https://ethereum-magicians.org/t/27690/4) (15 Feb 2026) describes this mechanism against an earlier version of the EIP, used by a challenger against a correct proposal (\"the fault proof game executes the precompile on L1 and stores the result\"), and [#6](https://ethereum-magicians.org/t/27690/6) (19 Feb 2026) names the risk to L2 bridges.\n- [EIP-8151](https://eips.ethereum.org/EIPS/eip-8151)'s Security Considerations warn about L2 fault proofs; the [first merged text](https://github.com/ethereum/EIPs/blob/d84e3da074/EIPS/eip-8151.md?plain=1#L137) (line 137) names both kinds of fix: \"removing such acceleration, or migrating to a pure recovery primitive\".\n- #19381 (precompile oracle gas for Glamsterdam).\n\nNew here: the overwrite (loading the key early doesn't protect it), the end-to-end run on deployed bytecode for three chains, and the two changes above that don't fix it.\n",
+      "createdAt": "2026-12-01T11:19:49Z",
+      "closedAt": "2026-12-15T17:43:12Z",
+      "state": "CLOSED",
+      "commentCount": 1
+    },
     {
       "id": "I_kwDODjvEJM8AAAABoNVtQA",
       "title": "op-conductor: flashblocks WebSocket server disconnects every client every 30 seconds",
@@ -82,23 +106,23 @@
       "deletions": 60
     },
     {
-      "id": "PR_kwDODjvEJM8AAAABRTSuAw",
-      "title": "op-node: check engine responses in FindL2Heads and CommitBlock, release the event loop on a panic",
-      "author": "sebastianst",
-      "number": 24363,
-      "body": "Three places where op-node acted on an unexpected response of its execution engine, or left the driver stuck after one.\n\n- **`FindL2Heads`** walks back from the unsafe head by parent hash and stops at the finalized block number. The engine client doesn't verify block hashes, and the walk didn't check the number of a parent block, so a parent with a wrong number could make it miss the finalized block. Such a block can't come from a working engine and a repeated reset reads it again, so op-node now stops with a critical error that names the two blocks.\n- **`CommitBlock`** (`opstack_commitBlock`) made the block the unsafe head for every `engine_newPayload` status other than `INVALID` and `INVALID_BLOCK_HASH`: also for `SYNCING`, `ACCEPTED` and an unknown status. It now returns a temporary build error for `SYNCING` and `ACCEPTED` and the generic build error for an unknown status, and the unsafe head stays.\n- **`BlockRefWithStatus`** holds the driver event loop during an L2 block lookup and released it only after the lookup returned. A panic in the lookup is recovered by the RPC server, which left the event loop blocked for good. The release is now deferred.\n\nThe other consistency checks in `FindL2Heads` (L1 origin and sequence number of a parent, wrong chain) keep their behaviour: the reset is retried.\n\n🤖 *Co-created with Claude Fable 5.2*\n",
+      "id": "PR_kwDODjvEJM8AAAABXJfM3w",
+      "title": "Fix translation drift",
+      "author": "mintlify",
+      "number": 24644,
+      "body": "## Summary\nTranslate English docs changes from 2026-12-08 to 2026-12-15 into Korean (ko).\n\n## Changes\n- New `ko/op-stack/features/per-chain-withdrawal-delays.mdx` (Fast withdrawals) and added it to ko nav in `docs.json`\n- `ko/op-stack/security/security-advisories.mdx`: added proxyd batch request and op-reth deposit minting advisories\n- `ko/chain-operators/guides/features/sequencer-defined-metering.mdx`: OP Enterprise marker in refund policies section; added heading IDs\n- `ko/notices/upgrade-22.mdx`: link to Fast withdrawals page\n- `ko/snippets/op-enterprise-feature.mdx`: consumer list update\n\n## Context\nScheduled translation workflow run.",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-11-23T15:32:05Z",
+      "createdAt": "2026-12-15T17:09:12Z",
       "mergedAt": null,
-      "additions": 195,
-      "deletions": 6
+      "additions": 215,
+      "deletions": 12
     }
   ],
   "codeChanges": {
     "additions": 0,
     "deletions": 0,
     "files": 0,
-    "commitCount": 39
+    "commitCount": 43
   },
   "completedItems": [],
   "topContributors": [
@@ -107,6 +131,16 @@
       "avatarUrl": "https://avatars.githubusercontent.com/u/227356789?u=29115492669672360521b690a3d498dbd6719a15&v=4",
       "totalScore": 92.39127328945926,
       "prScore": 92.39127328945926,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "claude",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/81847?u=577eaff0520b33aadc0f9fb6d11f5cdb2dd9486e&v=4",
+      "totalScore": 80.27435634543626,
+      "prScore": 80.27435634543626,
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0,
@@ -123,13 +157,13 @@
       "summary": null
     },
     {
-      "username": "claude",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/81847?u=577eaff0520b33aadc0f9fb6d11f5cdb2dd9486e&v=4",
-      "totalScore": 49.725050201102206,
-      "prScore": 49.725050201102206,
+      "username": "mds1",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
+      "totalScore": 35.04157121675225,
+      "prScore": 14.84157121675225,
       "issueScore": 0,
-      "reviewScore": 0,
-      "commentScore": 0,
+      "reviewScore": 20,
+      "commentScore": 0.2,
       "summary": null
     },
     {
@@ -143,16 +177,6 @@
       "summary": null
     },
     {
-      "username": "mds1",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/17163988?u=95114a00aa1ebac94d8fc8519598f168d2c5949f&v=4",
-      "totalScore": 29.518424036192307,
-      "prScore": 9.518424036192306,
-      "issueScore": 0,
-      "reviewScore": 20,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
       "username": "0xOneTony",
       "avatarUrl": "https://avatars.githubusercontent.com/u/112496816?u=774dc2790ed3cdafdad8d496326cd5e7b20c3c66&v=4",
       "totalScore": 27.61994374497971,
@@ -160,6 +184,16 @@
       "issueScore": 0,
       "reviewScore": 14,
       "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "mintlify",
+      "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
+      "totalScore": 27.566036886863323,
+      "prScore": 27.226036886863323,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.33999999999999997,
       "summary": null
     },
     {
@@ -183,6 +217,16 @@
       "summary": null
     },
     {
+      "username": "Wazabie",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
+      "totalScore": 20,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 20,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "Olexandr88",
       "avatarUrl": "https://avatars.githubusercontent.com/u/93856062?u=4cbc57455fe9dcbbc3f673ab2be9d168bf79644a&v=4",
       "totalScore": 19.791267697401207,
@@ -203,11 +247,41 @@
       "summary": null
     },
     {
+      "username": "ridloabelian",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/4745505?u=089a42982d639db21718e7246dc4e4210326e242&v=4",
+      "totalScore": 16.39017018598809,
+      "prScore": 11.890170185988092,
+      "issueScore": 0,
+      "reviewScore": 4.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "ihooni",
       "avatarUrl": "https://avatars.githubusercontent.com/u/37792049?u=5d5dfa80bc54fd29248ecec7b4a6d259f56450c1&v=4",
       "totalScore": 15.164347296253508,
       "prScore": 13.164347296253508,
       "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "pcw109550",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/29061389?u=37a4f55d3c4ccdc2e3ec9bd138c959e03bdb695a&v=4",
+      "totalScore": 14.84,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 14.5,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
+      "username": "yashvardhan-kukreja",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
+      "totalScore": 13.973400231387124,
+      "prScore": 13.973400231387124,
+      "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0,
       "summary": null
@@ -230,26 +304,6 @@
       "issueScore": 0,
       "reviewScore": 10,
       "commentScore": 0.2,
-      "summary": null
-    },
-    {
-      "username": "Wazabie",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
-      "totalScore": 10,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 10,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "pcw109550",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/29061389?u=37a4f55d3c4ccdc2e3ec9bd138c959e03bdb695a&v=4",
-      "totalScore": 9.84,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 9.5,
-      "commentScore": 0.33999999999999997,
       "summary": null
     },
     {
@@ -283,6 +337,16 @@
       "summary": null
     },
     {
+      "username": "donoso-eth",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/30406536?u=e14c63f3bdcf5d7c693dda433a30fe11b8b74162&v=4",
+      "totalScore": 5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "Inphi",
       "avatarUrl": "https://avatars.githubusercontent.com/u/3516807?u=760e102e0dd9d0d8c7361293c2b6c326e5bbf61a&v=4",
       "totalScore": 5,
@@ -301,11 +365,31 @@
       "reviewScore": 4.5,
       "commentScore": 0,
       "summary": null
+    },
+    {
+      "username": "sebastianst",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2607372?u=b72d05409d41d8654c6c8c7c174d8534297757dd&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "naturalflavo",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/107030534?u=50edf802c9b869c44bd1b0960672303bf4bb1c09&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
     }
   ],
-  "newPRs": 11,
+  "newPRs": 15,
   "mergedPRs": 0,
   "newIssues": 2,
-  "closedIssues": 0,
-  "activeContributors": 25
+  "closedIssues": 2,
+  "activeContributors": 33
 }
