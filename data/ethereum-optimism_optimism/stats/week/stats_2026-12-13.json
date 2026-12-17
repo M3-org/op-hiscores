@@ -5,7 +5,7 @@
     "intervalType": "week"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-12-13 to 2026-12-20, ethereum-optimism/optimism had 15 new PRs (0 merged), 2 new issues, and 33 active contributors.",
+  "overview": "From 2026-12-13 to 2026-12-20, ethereum-optimism/optimism had 16 new PRs (0 merged), 2 new issues, and 36 active contributors.",
   "topIssues": [
     {
       "id": "I_kwDODjvEJM8AAAABbPxntQ",
@@ -58,6 +58,42 @@
   ],
   "topPRs": [
     {
+      "id": "PR_kwDODjvEJM8AAAABR1ckWQ",
+      "title": "lokahi,kona-node: proof of concept for nodes following a separate interop verifier",
+      "author": "sebastianst",
+      "number": 24424,
+      "body": "**Proof of concept, not for merge.** Opened as a draft for CI feedback. Plan and progress are in #24423.\n\nUnifying the CL and EL into one node per chain does not fit a supernode that embeds each chain's consensus node. This checks the alternative: lokahi runs as a separate interop verifier, and each chain's kona-node derives for itself and takes its safe head, finalized head and denied blocks from lokahi over RPC.\n\nWhat is in here:\n- lokahi: verification, invalidation and replacement, a durable store, L1 reorg handling and finality, and op-supernode's `superroot_atTimestamp` and `supernode_syncStatus` in the same wire format.\n- kona-node: the authority client (one call returns an epoch, both heads and the denied blocks), block replacement, the undo when lokahi's epoch changes, op-node's handling of unsafe payloads around a denied block, and op-node's block-building RPC for the L2 test sequencer.\n- op-devstack: `DEVSTACK_SUPERNODE_KIND=lokahi` runs the supernode presets on lokahi with a kona-node per chain; a preset with a sequencer, a source node and a follower per chain; a mode that runs each chain as one op-reth process with embedded kona (the commit of #24407, cherry-picked).\n\nNo effect on users: kona-node behaves as before unless `--interop.authority-rpc` is set, and lokahi is not released.\n\nWhat CI should tell us: the kona-node acceptance job now runs the supernode presets on lokahi, with the op-node job on op-supernode as the control. The proofs presets run on lokahi here for the first time, so failures there are expected until they are triaged. CI has no job for the `op-reth` mode.\n\n🤖 *Co-created with Claude Opus 5.5 and Claude Fable 5.2*\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-11-25T13:03:34Z",
+      "mergedAt": null,
+      "additions": 20277,
+      "deletions": 555
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABTztD3Q",
+      "title": "op-evm2: OP Stack transaction execution on evm2",
+      "author": "sebastianst",
+      "number": 24539,
+      "body": "Adds `rust/op-evm2`, a `no_std` crate with the OP Stack transaction-level execution rules on the [evm2](https://github.com/alloy-rs/evm2) engine, ported from op-revm. reth is moving execution to evm2, and the OP rules need to exist there, checked against op-revm, before op-reth and kona can follow. Nothing in production uses the crate yet. The block executor comes in a follow-up PR.\n\nThe crate holds:\n- `OpSpecId`, with every fork listed in `OpSpecId::ALL` and the mapping to the Ethereum forks\n- `OpTx`, the OP transaction types, behind the `AsOpTx` trait, so a caller can bring its own transaction type\n- the deposit handler, and the Ethereum handlers with the OP fee hooks (L1 data fee, operator fee, fee vaults). A post-exec transaction is a no-op.\n- `L1BlockInfo`, loaded once per block\n- the precompile set of each fork, with its input limits, cached per spec by `OpPrecompileCache`\n- the result extension: why a deposit failed, the L1 fee, the operator fee\n- `OpVersion`, the spec and its execution parameters on a chain in one value, and `op_evm`, which builds the EVM from an `OpVersion` and the precompiles of its spec\n\n**Intended differences from op-revm**\n- Before Isthmus, an account whose code is `0xef0100‖address`: op-revm follows the delegation in every fork, while op-evm2 halts on `0xEF` as Ethereum does. Only legacy or genesis state could hold such code.\n- A balance credit above 2^256: evm2 saturates or wraps it where revm halts. This cannot happen, because the supply bounds balances.\n- Only with a check turned off, so only in simulation:\n  - the fee charge off with the balance check on;\n  - the nonce timing of a creation that cannot be funded, with the fee charge off;\n  - a payment above 128 bits with the balance check off, which is an error instead of op-revm's panic.\n- Only for a block builder that skips a rejected transaction: op-revm loads the block's fee parameters before it checks the sender, so a rejected transaction leaves them loaded; op-evm2 loads them at the first transaction that passes the sender checks. The two differ if `L1Block` is written between those points. A validated block has no rejected transaction, and there op-evm2 and op-revm load at the same transaction.\n\n**Review focus**\n- `src/handler/deposit.rs`, `src/handler/fees.rs`, `src/l1block.rs`, `src/precompiles.rs` against their op-revm counterparts. These are consensus rules. The `UPSTREAM-MIRROR` tags name the evm2 function each override copies.\n- The evm2 dependency: a git dependency on `alloy-rs/evm2`, pinned to a commit.\n\n**Testing**\n`tests/` runs each transaction on op-revm and on op-evm2 from one description and compares status, gas, logs, output and post-state:\n- proptest-generated transactions of every type, at every fork\n- every precompile at every fork, including the input-limit boundaries\n- the recorded revm-ee-tests vectors\n- named regression cases, including what a failed deposit keeps and what it reverts\n\nThe reference precompiles run on revm's native crypto backends, so op-evm2's pure-Rust backends are compared with other libraries. A unit test ties the spec mapping to the L1 fork that `alloy-op-hardforks` implies for each OP fork.\n\n**Consequences**\n- New git dependency `evm2` (`alloy-rs/evm2`, pinned to a commit) and a new `allow-git` entry for it in `deny.toml`. The required job `rust-reth-tag-pin` now also fails unless that commit is on the default branch of `alloy-rs/evm2`, because `allow-git` only matches the repository URL. The crate is `publish = false`.\n- `ruint` goes from 1.20.0 to 1.21.1, which evm2 requires. ruint is in kona-client's dependency tree, so the kona/Cannon prestate changes.\n- New required job `rust-op-evm2-parity`, through `required-rust-ci`: a PR that changes `rust/op-revm/src/` must also change `rust/op-evm2/`, or carry the trailer `Op-Evm2-Parity: n/a (<reason>)`.\n- `just test`, and so the rust-tests job, runs the op-evm2 tests a second time with default features (pure-Rust crypto) and stores that JUnit report separately. op-evm2 joins `check-no-std` and both wasm jobs, and the prestate Dockerfile copies the crate.\n- `upstream-mirrors.py` accepts `<pkg>@rev:<sha7>` tags for packages resolved from git.\n\n**Review findings not taken**\n- Reuse `op-alloy-flz` in place of `src/fast_lz.rs`: the size estimate is consensus-critical and the crate keeps it self-contained; the module doc says so.\n- Share one transaction registry across EVMs: it would need a cache that every caller holds, to save a few allocations per EVM.\n\n🤖 *Co-created with Fable 5.2*\n\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-03T10:04:14Z",
+      "mergedAt": null,
+      "additions": 15875,
+      "deletions": 56
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABTztaOg",
+      "title": "op-evm2: block execution on evm2",
+      "author": "sebastianst",
+      "number": 24540,
+      "body": "Adds the block level to op-evm2, ported from alloy-op-evm, and lets kona's `TrieDB` serve as the database of an evm2 block executor.\n\n- `OpEvmEnv`: the `OpVersion`, with the spec selected from the chain's hardforks, and the block environment of a block, built with `OpEvmEnv::for_block` (from a header), `OpEvmEnv::for_next_block` (a block to build on a parent) and, behind the `engine` feature, `OpEvmEnv::for_payload` (an engine API payload).\n- `OpBlockExecutor` implements `evm2::block::BlockExecutor`. It covers the pre-block system calls, the Canyon create2 deployer, the block gas limit with the deposit exemption before Regolith, fork activation blocks, the Jovian DA footprint limit, and the deposit receipt fields. The fork rules follow the EVM's spec. The chain spec only tells the Canyon transition block.\n- Post-exec refunds follow `PostExecMode`. A verifier applies the refunds of the payload. A producer takes them from a `RefundObserver` inspector, which an executor accepts only in `PostExecMode::Produce`. The settlement goes into the state changes of its transaction, so an uncommitted result is what the commit applies.\n- kona-executor: `TrieDB` implements evm2's database trait behind an `evm2` feature that is off by default and that only kona-executor's own tests enable. kona-client does not depend on evm2.\n\n**Intended differences from alloy-op-evm**\n- The bundle also lists code that a later transaction replaced or destroyed.\n\nThe refund settlement is not one of them: like alloy-op-evm, it prices the operator fee with the `L1Block` parameters read at the block's first refunded transaction, also when a deposit or a privileged call rewrites them mid-block. The proof program runs alloy-op-evm, so this is consensus. `fee_parameter_writes_settle_refunds_like_the_reference` pins it.\n\n**Review focus**\n- `src/block/mod.rs`, `src/block/result.rs`, `src/block/settlement.rs`: the commit path, the gas accounting (receipt gas against the regular gas that the block limit counts), and the refund settlement, including accounts that their own transaction created.\n- `src/post_exec/` against alloy-op-evm's `post_exec`.\n- `kona/crates/proof/executor/src/db/evm2.rs`.\n\n**Testing**\n- `tests/block_parity.rs` runs each block through `OpBlockExecutor` and through alloy-op-evm's executor from the same header, chain, pre-state and transactions. It compares receipts, gas, requests, the bundle state, errors and every uncommitted transaction result. It also checks that every contract in the bundle matches its code hash, and that the updates a state hook sees lead to the state of the bundle.\n- The blocks cover every fork and fork boundary, with a fork rule probed at each boundary, plus deposits, invalid transactions, the gas and DA limits, verifier and producer refunds (including at Lagoon), resumed execution, account life cycles, authorizations, EIP-161-empty accounts at the RIPEMD-160 precompile and at fee recipients, and random blocks.\n- The unit tests in `src/block/tests/` port alloy-op-evm's block and post-exec tests, and `src/env.rs` ports its env tests.\n- A kona-executor test runs every executor fixture through `OpBlockExecutor` on `TrieDB` and reproduces the recorded block.\n\n**Consequences**\n- `rust-op-evm2-parity` now also covers `rust/alloy-op-evm/src/`.\n- New op-evm2 dev-dependencies: alloy-evm, alloy-op-evm, alloy-signer, alloy-signer-local. alloy-op-hardforks becomes a regular dependency. kona-executor gains a dev-dependency on op-evm2.\n- No package version changes in the lockfile. The kona/Cannon prestate hash differs from #24539's, but the client compiles no new code: the `evm2` feature of kona-executor is off for it, and the added `mod` declaration shifts the source locations the binary embeds.\n\n**Review findings not taken**\n- Cache accounts that are absent from the trie in `TrieDB`, so a storage read of one does not walk the account trie again: left for the change that makes kona execute on evm2.\n- Seed a resumed executor with the gas and DA footprint totals of the transactions before the resume point: the only caller, op-reth's flashblocks worker, adds the totals of its cached prefix outside the executor, as it does with alloy-op-evm today, and neither checks the block limits across the prefix. Left for a follow-up that changes the worker with it.\n- Check the non-empty refund list of a verified payload again when the block finishes: the pre-execution step checks it, and alloy-op-evm has the same single check.\n\nStacked on #24539.\n\n🤖 *Co-created with Fable 5.2*\n\n\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-03T10:04:36Z",
+      "mergedAt": null,
+      "additions": 9339,
+      "deletions": 42
+    },
+    {
       "id": "PR_kwDODjvEJM8AAAABR2kBfw",
       "title": "op-node,kona,op-acceptance-tests: add a derivation parity suite",
       "author": "nonsense",
@@ -70,62 +106,36 @@
       "deletions": 0
     },
     {
-      "id": "PR_kwDODjvEJM8AAAABV4pe1A",
-      "title": "contracts-bedrock: fix U23 audit fixes in the compliance module",
-      "author": "0xiamflux",
-      "number": 24621,
-      "body": "## Changes\n- **Policies must match their module.** `initialize` and `setPolicy` now revert unless the policy's `module()` returns this `ComplianceModule`. Previously, the owner could set a policy bound to another module, so items held by this module could never be cleared through it. Every `IPolicy` must now implement `module()`. `VisionPolicyV1.module()` now returns `address` instead of `IComplianceModule`; both encode as `address`, so its ABI is unchanged.\n- **Best-effort batch completion.** With `multicall`, a single failed completion reverts the whole batch, for example a withdrawal whose target reverts or burns all its gas, or an item someone already completed. Any user with a held item can stall clearing for the whole batch this way. The new `clearAndCompleteBatch` records every verdict, then tries to complete each item under a per-item gas cap. An item that fails, or whose cap no longer fits in the remaining gas, emits `CompletionFailed` and keeps its verdict, so anyone can complete it later. Each cap is about 1.3–1.5× the most expensive honest completion we measured under EIP-8037 pricing. `multicall` and the single-item functions are unchanged: they still revert the whole call on any failure.\n- **Allowlist and denylist cover both chains (NatSpec only).** One entry covers an address both as an L1 deposit sender and as an L2 withdrawal sender. An L1 contract sends withdrawals from its aliased address, which needs its own entry. Operators should only list an address that the same party controls on both chains.\n- **Stricter `ConfigureComplianceModule` inputs.** The script now rejects:\n  - a zero `maxVerdictValidity`, which would stop any verdict from being recorded, so held items could never clear;\n  - the Portal or the L1CrossDomainMessenger in any role: both call targets with calldata chosen on L2, so any L2 user could act in that role;\n  - the broadcaster as policy owner or verdict writer, since it is a temporary key.\n- **Comment fixes.** Corrects the `l2Sender` and `heldTokensTotal` comments, which described the wrong behavior.\n- **Removed hold-delay check.** Removes the `ConfigureComplianceModule` check that `holdDelay` is below the Portal's proof maturity delay. The Holdable Time counts from when a withdrawal becomes finalizable, which is already after the proof maturity delay, so the check protected nothing. `VisionPolicyV1` still caps `holdDelay` at 12 hours.",
+      "id": "PR_kwDODjvEJM8AAAABVJiO4g",
+      "title": "rust!: update reth to v2.11.0 and move op-reth to evm2",
+      "author": "sebastianst",
+      "number": 24591,
+      "body": "Moves op-reth to reth v2.11.0, which executes on evm2 instead of revm. op-reth now executes OP blocks through `op-evm2` and no longer depends on op-revm, alloy-op-evm, alloy-evm, revm or reth-revm. kona keeps executing on op-revm.\n\nStacked on #24540. Draft for validation: the reth crates are pinned by `rev` to the head of ethereum-optimism/reth#59 until its fork tag exists, so `rust-reth-tag-pin` fails. Like reth, the workspace patches every evm2 dependency to one revision and patches the reth-core crates.\n\nAlso in this PR:\n- Storage errors during execution stay internal errors, never invalid payloads, and executed transactions always carry their EIP-2718 encoding (tests for both).\n- The precompile result cache covers only op-reth's own precompiles. A set installed with `with_precompiles` is cached only after `with_precompile_cache_policy`.\n- Flashblocks hold a streamed post-exec transaction to the rules of a sealed block, Lagoon gate included. This is stricter than before and affects pending state only.\n- Proofs initialization refuses a source database with an interrupted pipeline unwind.\n- op-reth releases on `rust/op-evm2/` changes.\n- reth-optimism-evm builds the EVM environment of an engine payload itself. Its newtype around the op-evm2 transaction exists only for reth's transaction traits (paradigmxyz/reth#29086).\n- UPSTREAM-MIRROR tags are verified against the pinned revision, and the docs describe op-reth on evm2.\n\nThe `alloy-trie` bump in the SP1 guest lock changes the Cannon absolute prestate and the SP1 program vkeys.\n\nNot yet done: re-execution of mainnet and Sepolia ranges against the revm-based op-reth, and the reth update, deposit and security reviews.\n\nBREAKING CHANGE: op-reth operators must check their command line before upgrading. reth v2.11.0 removes the hidden legacy flags `--rpc-cache.max-headers`, `--engine.legacy-state-root`, `--engine.caching-and-prewarming`, `--engine.parallel-sparse-trie`, `--engine.disable-parallel-sparse-trie` and `--engine.precompile-cache`, and the flag `--engine.state-root-task-compare-updates`; a node started with one of them refuses to start, so drop them. With `--auth-ipc` and `--instance`, the default engine API socket gets the instance number appended; set `--auth-ipc.path` to keep the old path. op-reth now rejects the `--jit` options, which it never applied; remove them. JSON-RPC error messages of invalid transactions change their wording, historical `eth_getProof` returns zero code and storage hashes for an absent account, and `callMany` requests of the `eth`, `debug` and `trace` namespaces are bounded in size.\n\n🤖 *Co-created with Claude Opus 5.5*\n\n",
       "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-10T21:43:43Z",
+      "createdAt": "2026-12-08T14:08:25Z",
       "mergedAt": null,
-      "additions": 1354,
-      "deletions": 59
-    },
-    {
-      "id": "PR_kwDODjvEJM8AAAABRoVYgg",
-      "title": "op-reth,kona-node: expose minimal embedded consensus integration",
-      "author": "joshklop",
-      "number": 24407,
-      "body": "Allows op-reth and downstream binaries such as Premium to run embedded Kona through the experimental `--rollup.consensus.*` flags. This ports the feature from #23826 onto develop and exposes a shared consensus runner while retaining the existing concrete node launch API.\n\nExecution starts before consensus; either component finishing ends the combined run. Operators supply the Engine API endpoint and JWT. Devstack can select the combined process with `DEVSTACK_L2CL_KIND=op-reth`.\n\nBefore rebasing, targeted Rust Clippy/docs, 142 Rust tests, devstack package tests, and live embedded block-production smoke tests passed. The affected acceptance packages compiled. Tests requiring independent EL/CL shutdown skip only in embedded mode; replacement engine-behavior and combined-restart tests are being developed on a separate, unpushed branch and are not included here. There is no embedded-mode CI job yet.\n\nRust and Go source reviews found no blocking issues. Full-workspace Rust lint was not rerun; full Go lint and the post-rebase devstack package tests pass. Draft for design review.\n\nDownstream Premium draft: https://github.com/ethereum-optimism/optimism-premium/pull/532.\n",
-      "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-11-24T18:36:05Z",
-      "mergedAt": null,
-      "additions": 633,
-      "deletions": 85
-    },
-    {
-      "id": "PR_kwDODjvEJM8AAAABWzc3vA",
-      "title": "kona-node,docs: accept units in duration flags.",
-      "author": "rjaysolamo",
-      "number": 24636,
-      "body": "## Description\n\nUpdates `kona-node` duration flags to accept explicit time units while preserving backwards compatibility with existing configurations.\n\nSupported suffixes:\n- `ms` — milliseconds\n- `s` — seconds\n- `m` — minutes\n- `h` — hours\n\nBare integer values retain their existing flag-specific units.\n\nChanges include:\n- Adds a shared duration parser with checked arithmetic and input validation.\n- Applies duration parsing to the affected P2P, conductor, L1, and L2 flags.\n- Rejects malformed, negative, fractional, compound, and overflowing values.\n- Preserves existing zero-value restrictions for L1 epoch polling and L2 engine timeout.\n- Updates CLI help defaults to display explicit units.\n- Updates Kona node configuration documentation.\n\n## Tests\n\nAdded unit tests covering:\n- Legacy bare-number parsing.\n- Explicit duration suffixes.\n- Invalid and malformed inputs.\n- Overflow handling.\n- L1 slot-duration whole-second validation.\n- Flag parsing and zero-value restrictions.\n\n**Validation status:** Tests, formatting, and compilation have not yet been run. The local environment used to prepare this change does not have the Rust toolchain installed. CI results are pending.\n\n## Additional context\n\nThis change addresses the ambiguity in duration flag configuration and retains compatibility with existing deployments.\n\nL1 slot-duration override continues to require whole-second precision because the downstream configuration accepts whole seconds.\n\n## Metadata\n\n- Fixes #24569",
-      "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-14T16:01:24Z",
-      "mergedAt": null,
-      "additions": 292,
-      "deletions": 60
-    },
-    {
-      "id": "PR_kwDODjvEJM8AAAABXJfM3w",
-      "title": "Fix translation drift",
-      "author": "mintlify",
-      "number": 24644,
-      "body": "## Summary\nTranslate English docs changes from 2026-12-08 to 2026-12-15 into Korean (ko).\n\n## Changes\n- New `ko/op-stack/features/per-chain-withdrawal-delays.mdx` (Fast withdrawals) and added it to ko nav in `docs.json`\n- `ko/op-stack/security/security-advisories.mdx`: added proxyd batch request and op-reth deposit minting advisories\n- `ko/chain-operators/guides/features/sequencer-defined-metering.mdx`: OP Enterprise marker in refund policies section; added heading IDs\n- `ko/notices/upgrade-22.mdx`: link to Fast withdrawals page\n- `ko/snippets/op-enterprise-feature.mdx`: consumer list update\n\n## Context\nScheduled translation workflow run.",
-      "repository": "ethereum-optimism/optimism",
-      "createdAt": "2026-12-15T17:09:12Z",
-      "mergedAt": null,
-      "additions": 215,
-      "deletions": 12
+      "additions": 2837,
+      "deletions": 2556
     }
   ],
   "codeChanges": {
     "additions": 0,
     "deletions": 0,
     "files": 0,
-    "commitCount": 43
+    "commitCount": 45
   },
   "completedItems": [],
   "topContributors": [
+    {
+      "username": "0xarktos",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
+      "totalScore": 112.00719181645518,
+      "prScore": 85.00719181645516,
+      "issueScore": 0,
+      "reviewScore": 27,
+      "commentScore": 0,
+      "summary": null
+    },
     {
       "username": "rjaysolamo",
       "avatarUrl": "https://avatars.githubusercontent.com/u/227356789?u=29115492669672360521b690a3d498dbd6719a15&v=4",
@@ -147,12 +157,32 @@
       "summary": null
     },
     {
-      "username": "0xarktos",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
-      "totalScore": 67.23493137336007,
-      "prScore": 40.23493137336006,
+      "username": "sbvegan",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
+      "totalScore": 42.457612288668116,
+      "prScore": 22.457612288668113,
       "issueScore": 0,
-      "reviewScore": 27,
+      "reviewScore": 20,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xiamflux",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
+      "totalScore": 40.0164384945285,
+      "prScore": 17.316438494528505,
+      "issueScore": 0,
+      "reviewScore": 22.5,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "ridloabelian",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/4745505?u=089a42982d639db21718e7246dc4e4210326e242&v=4",
+      "totalScore": 37.973270588192506,
+      "prScore": 33.47327058819251,
+      "issueScore": 0,
+      "reviewScore": 4.5,
       "commentScore": 0,
       "summary": null
     },
@@ -164,16 +194,6 @@
       "issueScore": 0,
       "reviewScore": 20,
       "commentScore": 0.2,
-      "summary": null
-    },
-    {
-      "username": "sbvegan",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
-      "totalScore": 32.457612288668116,
-      "prScore": 22.457612288668113,
-      "issueScore": 0,
-      "reviewScore": 10,
-      "commentScore": 0,
       "summary": null
     },
     {
@@ -207,16 +227,6 @@
       "summary": null
     },
     {
-      "username": "0xiamflux",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
-      "totalScore": 22.7,
-      "prScore": 0,
-      "issueScore": 0,
-      "reviewScore": 22.5,
-      "commentScore": 0.2,
-      "summary": null
-    },
-    {
       "username": "Wazabie",
       "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
       "totalScore": 20,
@@ -243,16 +253,6 @@
       "prScore": 0,
       "issueScore": 0,
       "reviewScore": 18,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "ridloabelian",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/4745505?u=089a42982d639db21718e7246dc4e4210326e242&v=4",
-      "totalScore": 16.39017018598809,
-      "prScore": 11.890170185988092,
-      "issueScore": 0,
-      "reviewScore": 4.5,
       "commentScore": 0,
       "summary": null
     },
@@ -317,6 +317,16 @@
       "summary": null
     },
     {
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 6.553306144334054,
+      "prScore": 6.553306144334054,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "opgitgovernance",
       "avatarUrl": "https://avatars.githubusercontent.com/u/188376469?u=041d7b9060b2b1b5db7f8631b82745a46744bb7f&v=4",
       "totalScore": 5.268306144334055,
@@ -367,6 +377,16 @@
       "summary": null
     },
     {
+      "username": "aakoshh",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/2684603?u=5ac02e30cb884869fbfc6b10cc958959888e6e7d&v=4",
+      "totalScore": 0.33999999999999997,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.33999999999999997,
+      "summary": null
+    },
+    {
       "username": "sebastianst",
       "avatarUrl": "https://avatars.githubusercontent.com/u/2607372?u=b72d05409d41d8654c6c8c7c174d8534297757dd&v=4",
       "totalScore": 0.2,
@@ -385,11 +405,21 @@
       "reviewScore": 0,
       "commentScore": 0.2,
       "summary": null
+    },
+    {
+      "username": "Nealo",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/3241395?u=cb9c29bc24e32fd7d7ce35c4d68b335e610ea058&v=4",
+      "totalScore": 0.2,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
     }
   ],
-  "newPRs": 15,
+  "newPRs": 16,
   "mergedPRs": 0,
   "newIssues": 2,
   "closedIssues": 2,
-  "activeContributors": 33
+  "activeContributors": 36
 }
