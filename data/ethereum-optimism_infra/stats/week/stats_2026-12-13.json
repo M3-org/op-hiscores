@@ -5,9 +5,21 @@
     "intervalType": "week"
   },
   "repository": "ethereum-optimism/infra",
-  "overview": "From 2026-12-13 to 2026-12-20, ethereum-optimism/infra had 4 new PRs (3 merged), 0 new issues, and 22 active contributors.",
+  "overview": "From 2026-12-13 to 2026-12-20, ethereum-optimism/infra had 5 new PRs (3 merged), 0 new issues, and 22 active contributors.",
   "topIssues": [],
   "topPRs": [
+    {
+      "id": "PR_kwDOL-xLQ88AAAABYVLmKw",
+      "title": "feat(proxyd): add auth label to per-call, latency, cache and tx-validation metrics",
+      "author": "yashvardhan-kukreja",
+      "number": 863,
+      "body": "## What\n\nAdds an `auth` label to the proxyd metrics that describe what a caller got back, so they can be split per API key:\n\n| Metric | Labels before → after |\n|---|---|\n| `proxyd_rpc_calls_total` | `backend_name, method_name, status_code, transport` → `auth, …` |\n| `proxyd_http_request_by_method_duration_seconds` | `method_name` → `auth, method_name` |\n| `proxyd_http_response_codes_total` | `status_code` → `auth, status_code` |\n| `proxyd_cache_{hits,misses,errors}_total` | `method` → `auth, method` |\n| `proxyd_rpc_notifications_total` | `backend_name` → `auth, backend_name` |\n| `proxyd_tx_validation_results_total` | `method, result` → `auth, method, result` |\n| `proxyd_rpc_interop_validations_total` | `result, reason, strategy` → `auth, result, reason, strategy` |\n\n`auth` is the `[authentication]` alias of the caller's key, the same value the existing `auth` label on `rpc_forwards_total`, `rpc_errors_total` and the other per-attempt metrics already carries. It is `none` for requests without a key and for requests rejected with 401. It is never the key itself: a test checks that the key does not appear in any label value.\n\nImplementation:\n- New `authLabel(ctx)` helper. It returns `none` for a nil ctx: `HandleRPC`'s deferred duration recorder runs with a nil ctx when `populateContext` rejects the request.\n- `RecordRPCCall`, `recordRPCCalls`, `recordRPCCallsAll`, `RecordRPCNotification`, `RecordHTTPRequestByMethodDuration` and `RecordCache{Hit,Miss,Error}` now take a `ctx`. Every call site already had one. On WS, it is the connection ctx from `HandleWS`, which carries the alias.\n- New `RecordHTTPResponseCode(ctx, code)` and `recordTxValidationResult(ctx, method, result)` replace the direct `WithLabelValues` calls.\n\nNot changed: `rpc_backend_request_duration_seconds` (a summary, counted per backend attempt) and the `txmon_*` metrics (the tx monitor doesn't keep the request ctx).\n\n## Why\n\nToday only the metrics that count backend attempts (retries included) carry `auth`. The final outcome a client received, its latency and its cache hits can't be split per key. A per-key error rate today has to be built from `rpc_errors_total / rpc_forwards_total`. That counts retries, and it leaves cache hits out of the denominator because `cache_hits_total` has no `auth` label.\n\n## Cardinality\n\n- Deployments without `[authentication]` emit only `auth=\"none\"`, so their series count does not change.\n- With `[authentication]`, the worst case is (number of aliases + 1) × today's series. A series exists only for the alias × method combinations actually seen.\n- The latency histogram is the biggest contributor: 15 series per (auth, method) per instance.\n\n## Compatibility\n\nExisting queries over these metrics that aggregate (`sum by (…)`) are unaffected. Queries that divide or join them with other metrics without aggregating need `ignoring(auth)`. This is noted in the CHANGELOG.\n\nOn the latency histogram, 401s are recorded as `auth=\"none\"` with `method_name=\"unknown\"`, because proxyd rejects them before it reads the body. With `public_access = true`, a latency query for `none` that sums across methods therefore mixes fast 401s with real keyless traffic. Filter on `method_name!=\"unknown\"` to exclude them. Per-method and per-alias series are unaffected.\n\n## Upgrade notes\n\nOperators with many aliases in `[authentication]` may want to compare series counts before and after upgrading.\n\n## Verified\n\n- `go test -race -count=1 ./...` in `proxyd/`: all 3 packages pass (proxyd, integration_tests, pkg/avg-sliding-window)\n- `golangci-lint run ./...` (v2.11.4, the version pinned in `mise.toml`): 0 issues\n- New tests:\n  - `TestAuthLabel`\n  - `TestRequestMetricsCarryAuthAlias`: single call, batch, invalid key → `none`/401, and the key never appears as a label value\n  - `TestRPCCacheMetricsCarryAuthAlias`\n  - `integration_tests/TestAuthLabelMetricsEndToEnd`: HTTP calls and a cache hit with Redis, plus a WS mapped call, a relayed subscribe and its notification\n- Updated existing tests for the new signatures and the extra label. `getHttpResponseCodeCount` now sums across `auth` series.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-12-19T20:02:28Z",
+      "mergedAt": null,
+      "additions": 416,
+      "deletions": 66
+    },
     {
       "id": "PR_kwDOL-xLQ88AAAABXyFf-g",
       "title": "proxyd: optional dedicated Redis for the frontend rate limiter",
@@ -29,7 +41,7 @@
       "repository": "ethereum-optimism/infra",
       "createdAt": "2026-12-18T23:44:56Z",
       "mergedAt": null,
-      "additions": 100,
+      "additions": 164,
       "deletions": 32
     },
     {
@@ -55,25 +67,13 @@
       "mergedAt": "2026-12-17T09:56:33Z",
       "additions": 6,
       "deletions": 6
-    },
-    {
-      "id": "PR_kwDOL-xLQ88AAAABX34_BA",
-      "title": "fix(proxyd): drop redundant mutex from StaticMethodHandler",
-      "author": "yashvardhan-kukreja",
-      "number": 861,
-      "body": "## Summary\n\nRemoves the `sync.RWMutex` from `StaticMethodHandler`. It protected no state and serialized cache access unnecessarily.\n\n## Why\n\n- The handler's fields (`cache`, `filterGet`, `filterPut`) are set once in `newRPCCache` and never mutated.\n- Every `Cache` implementation is already safe for concurrent use: the in-memory LRU has its own mutex, the go-redis clients are concurrency-safe, and `fallbackCache` / `cacheWithCompression` are stateless wrappers.\n- Get and Put are separate calls from `server.go`, so the lock gave no check-then-act atomicity either.\n\nThe cost: a single `staticHandler` instance is shared by six methods (`eth_chainId`, `net_version`, `eth_getBlockByHash`, ...). `PutRPCMethod` held the exclusive lock across `cache.Put`, which with Redis is a network round trip, so every in-flight `SETEX` blocked all cache reads for those methods and serialized writes.\n\n## Testing\n\n`go vet ./...` and `go test -race ./...` pass in `proxyd/`.\n\nMade with [Grok Build](https://cursor.com)",
-      "repository": "ethereum-optimism/infra",
-      "createdAt": "2026-12-17T22:54:21Z",
-      "mergedAt": "2026-12-17T23:09:24Z",
-      "additions": 0,
-      "deletions": 8
     }
   ],
   "codeChanges": {
     "additions": 227,
     "deletions": 17,
     "files": 11,
-    "commitCount": 10
+    "commitCount": 12
   },
   "completedItems": [
     {
@@ -134,6 +134,16 @@
       "summary": null
     },
     {
+      "username": "yashvardhan-kukreja",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
+      "totalScore": 92.9930957883181,
+      "prScore": 87.9930957883181,
+      "issueScore": 0,
+      "reviewScore": 5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "rjaysolamo",
       "avatarUrl": "https://avatars.githubusercontent.com/u/227356789?u=29115492669672360521b690a3d498dbd6719a15&v=4",
       "totalScore": 92.93127328945927,
@@ -141,6 +151,16 @@
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0.54,
+      "summary": null
+    },
+    {
+      "username": "ridloabelian",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/4745505?u=089a42982d639db21718e7246dc4e4210326e242&v=4",
+      "totalScore": 85.18230681196846,
+      "prScore": 73.84230681196846,
+      "issueScore": 2,
+      "reviewScore": 9,
+      "commentScore": 0.33999999999999997,
       "summary": null
     },
     {
@@ -170,16 +190,6 @@
       "prScore": 80.27435634543626,
       "issueScore": 0,
       "reviewScore": 0,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "ridloabelian",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/4745505?u=089a42982d639db21718e7246dc4e4210326e242&v=4",
-      "totalScore": 73.36001098198199,
-      "prScore": 64.36001098198199,
-      "issueScore": 0,
-      "reviewScore": 9,
       "commentScore": 0,
       "summary": null
     },
@@ -220,16 +230,6 @@
       "prScore": 43.59738961585069,
       "issueScore": 0,
       "reviewScore": 0,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "yashvardhan-kukreja",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/25801460?u=2a32a3da993655526c3670024f95d6e60737a068&v=4",
-      "totalScore": 43.09301252005524,
-      "prScore": 38.09301252005524,
-      "issueScore": 0,
-      "reviewScore": 5,
       "commentScore": 0,
       "summary": null
     },
@@ -294,6 +294,16 @@
       "summary": null
     },
     {
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 26.213224577336216,
+      "prScore": 26.213224577336216,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "Olexandr88",
       "avatarUrl": "https://avatars.githubusercontent.com/u/93856062?u=4cbc57455fe9dcbbc3f673ab2be9d168bf79644a&v=4",
       "totalScore": 19.991267697401206,
@@ -301,16 +311,6 @@
       "issueScore": 2,
       "reviewScore": 0,
       "commentScore": 0.2,
-      "summary": null
-    },
-    {
-      "username": "nove-superchain-registry",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
-      "totalScore": 19.65991843300216,
-      "prScore": 19.65991843300216,
-      "issueScore": 0,
-      "reviewScore": 0,
-      "commentScore": 0,
       "summary": null
     },
     {
@@ -350,6 +350,16 @@
       "prScore": 0,
       "issueScore": 0,
       "reviewScore": 15,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "siddhant-k08",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/124372481?u=d653b8b9ac94055ff2ea73589e8c4fa2b050aff5&v=4",
+      "totalScore": 10.775295829986474,
+      "prScore": 10.775295829986474,
+      "issueScore": 0,
+      "reviewScore": 0,
       "commentScore": 0,
       "summary": null
     },
@@ -474,7 +484,7 @@
       "summary": null
     }
   ],
-  "newPRs": 4,
+  "newPRs": 5,
   "mergedPRs": 3,
   "newIssues": 0,
   "closedIssues": 0,
