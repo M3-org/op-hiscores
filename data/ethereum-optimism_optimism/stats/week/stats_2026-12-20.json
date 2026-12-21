@@ -5,20 +5,89 @@
     "intervalType": "week"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-12-20 to 2026-12-27, ethereum-optimism/optimism had 0 new PRs (0 merged), 0 new issues, and 0 active contributors.",
-  "topIssues": [],
-  "topPRs": [],
+  "overview": "From 2026-12-20 to 2026-12-27, ethereum-optimism/optimism had 1 new PRs (0 merged), 1 new issues, and 2 active contributors.",
+  "topIssues": [
+    {
+      "id": "I_kwDODjvEJM7veEKM",
+      "title": "flashblocks WS endpoint Unexpected",
+      "author": "lvxiao1",
+      "number": 19366,
+      "repository": "ethereum-optimism/optimism",
+      "body": "Hi OP team,\nI'm getting 429 rate limit when connecting to the flashblocks WS endpoint: wss://op-mainnet-fb-ws-pub.optimism.io/wsMy node is using flashblocks but currently restricted.\nHow can I get this limit removed or access it properly?\nThanks!\n",
+      "createdAt": "2026-03-03T16:37:33Z",
+      "closedAt": "2026-12-20T13:04:52Z",
+      "state": "CLOSED",
+      "commentCount": 0
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABqb0bKQ",
+      "title": "op-reth: safe/finalized heads stall behind moving persisted tip — changeset cache misses on derived-payload revert range (aggregate scan → read-tx timeout → Engine API deadline)",
+      "author": "swiftnodes",
+      "number": 24656,
+      "repository": "ethereum-optimism/optimism",
+      "body": "## Summary\n\nOn OP Mainnet with **op-reth v2.10.0** (`ethereum-optimism/reth` tag `op-v2.7.0-2`) and **op-supernode v1.2.0**, `safe`/`finalized` stalled behind the unsafe tip while the unsafe chain continued advancing normally (~1 block / 2 s). The derived-payload path repeatedly misses the trie changeset cache because its revert range ends at the **moving persisted DB tip** (`finish`), so the cache key changes every time persistence runs. Each miss falls back to an aggregate DB-based trie changeset computation over the whole `safe+1..=finish` range (up to ~44k blocks), which exceeds the MDBX read-transaction timeout. The Engine API then times out at ~12 s retry cadence, so `safe` can never advance — a livelock.\n\nI could not find an existing issue for this exact failure mode (safe-head stall behind a moving persisted tip); the related reth issues are listed below.\n\n## Versions\n\n- `op-reth v2.10.0` → `ethereum-optimism/reth` `op-v2.7.0-2` (also observed with `op-reth v2.12.0` → `op-v2.8.1-1` in a 15-minute test window: 0 cache hits, no catch-up)\n- `op-supernode v1.2.0`\n- Network: OP Mainnet\n- Host: 12 CPU cores, 128 GB RAM, local NVMe; other services co-located on the same host\n\n## Observed behavior (sanitized)\n\n### op-supernode\n\n`Engine temporary error` ~46–48 times per 10 minutes (tight ~12 s retry cadence):\n\n```\nEngine temporary error ... temporarily cannot insert new safe block ... Post \"http://127.0.0.1:8551\": context deadline exceeded\n```\n\n`chain 10` had `unsafe = safe = finalized` pinned at the same height while chain 130 (a second chain on the same supernode) continued recording local safe heads normally.\n\n### op-reth\n\nChangeset cache miss on every derived-payload attempt, with `start_block = safe + 1` fixed and `end_block` advancing as blocks are persisted:\n\n```\nWARN reth_storage_overlay::changeset_cache: Changeset cache MISS in range start_block=161055135 end_block=161081207, falling back to aggregate DB-based computation\n...\nWARN reth_storage_overlay::changeset_cache: Changeset cache MISS in range start_block=161055135 end_block=161082854, falling back to aggregate DB-based computation\n```\n\n(Anonymized block numbers from one episode; `start_block` was fixed at `safe+1`, `end_block` advanced in steps of tens to thousands of blocks.)\n\nMetric samples over the episode:\n\n```\ntrie_changeset_cache_hits_total     0\ntrie_changeset_cache_misses_total   434\ntrie_changeset_cache_evictions_total 14\ntrie_changeset_cache_size            1\n```\n\nAfter several hours the safe head moved slowly to height X and then stayed flat for >5 hours while `latest` advanced every ~2 s; the safe/latest gap grew to ~44,000 blocks (~24.5 h). Across a later sample, hits were still 0 with misses growing monotonically.\n\nRead-transaction errors in the derived-payload path:\n\n```\nWARN op_reth::payload ... Failed to build derived payload, building it in the wrapped payload service ... evm execution error: failed to read a value from a database table: read transaction has been timed out (-96000)\nWARN reth_db::mdbx ... A database read transaction has been open for too long open_duration=300s\nWARN reth_db::mdbx ... Long-lived read transaction has been timed out open_duration=300s\n```\n\n`--db.read-transaction-timeout` defaults to 300 s; these timeouts recur on every aggregate miss.\n\n### Timeline (approximate)\n\n- `2026-12-18T23:46Z`: `Changeset cache MISS in range` warnings begin at a normal rate.\n- `2026-12-19T19:19Z`: degraded to tens of misses/min; first Engine API `context deadline exceeded`.\n- `2026-12-19T19:47Z`: first `-96000` read-transaction timeout.\n- `2026-12-20T15:35Z`: safe head stops advancing entirely while the unsafe chain continues.\n- `2026-12-20T20:45Z`: safe/latest gap ~44,025 blocks; Engine errors 48/10 min; cache hits 0.\n\nNot a reorg: the unsafe chain and peer connectivity stayed healthy throughout, and restarting op-reth with the same versions/arguments (and a bounded upgrade to v2.12.0 followed by rollback) did not restore cache hits or safe progress.\n\n## Root-cause analysis (code at `op-v2.7.0-2`)\n\n1. `crates/storage/storage-overlay/src/builder.rs::revert_blocks` builds the revert range as `anchor.number + 1..=finish.number`, where `anchor` is the parent (safe head) and `finish` is the persisted DB `Finish` tip.\n2. `crates/storage/storage-overlay/src/changeset_cache.rs::get_or_compute_range` computes the cache key `ChangesetRangeKey { start_block, end_block, end_block_hash }` with `end_block = finish.number` and `end_block_hash` = hash of `finish`.\n3. On a miss, the aggregate computation stores only the composite range key (no per-block keys), so later calls for the same anchor but a newer persisted tip cannot reuse any part of the cached range.\n4. Persistence advances continuously while the safe head is behind (defaults: `persistence_threshold = 50`, `memory_block_buffer_target = 5`), so every ~12 s Engine retry sees a new `end_block`/`end_block_hash` → miss → aggregate scan over `safe+1..=finish` → read-tx timeout → Engine timeout → safe never advances → livelock.\n5. Even if one aggregate run completes, advancing `safe` by one block changes `start_block` (and `finish` keeps moving), so the next derived payload misses again; the cache cannot drain the backlog.\n6. `eviction` uses `min(finalized, last_block - 64)` and evicts old entries, but the primary failure is key mismatch before eviction is the limiting factor.\n\n## Reproduction (unit-level, exact fork crate)\n\nAdded a characterization test against the `op-v2.7.0-2` `reth-storage-overlay` crate using its existing test DB factory (`crates/storage/storage-overlay/src/changeset_cache.rs`, test `advancing_finish_tip_misses_cached_range_for_same_anchor`):\n\n1. Anchor = block 1, Finish = block 3 → request range `2..=3` → cache MISS, 1 entry under `ChangesetRangeKey(2, 3, hash3)`; no single-block keys are inserted.\n2. Persistence advances Finish to block 4 while the anchor stays at 1 → request range `2..=4` → cache MISS again, 2 entries total.\n3. All 12 tests in the `changeset_cache` module pass, including this new test.\n\nThis matches the production log pattern (`safe+1` fixed, `end_block` advancing, hits 0).\n\n## Config knobs evaluated\n\n- No CLI flag exists for the changeset cache itself.\n- `--db.read-transaction-timeout` (default 300 s; 0 = unbounded) only delays the timeout; `0` would leave the Engine request blocked indefinitely instead of timing out at ~12 s.\n- `--engine.persistence-threshold` / `--engine.memory-block-buffer-target` only change how often `finish` advances (or increase memory buffering); they do not make the cached range reusable when `finish` moves or when `safe` advances.\n\n## Upstream status check\n\n- `paradigmxyz/reth` PR #28938 (`perf(trie): reuse cached reverts above a changeset range`, merged 2026-12-03) adds suffix-revert reuse only when `end_block < finish.number`. In the failing derived-payload call, `end_block == finish.number`, so `suffix_reverts` is `None` and the aggregate computation is unchanged.\n- Upstream main's bounded-range cache (`get_or_compute_bounded_range` / `with_bounded_trie_revert_caching`) is wired only into `BlockchainProvider`'s historical state range view (`crates/storage/provider/src/providers/blockchain_provider.rs`), not into the engine overlay builder / derived-payload path, which still uses the shared `get_or_compute_range`.\n- `ethereum-optimism/reth` refs checked (`main`, `op-v2.11.0`, `op-v2.8.1`, `op-v2.7.0-2`) do not contain #28938 or the bounded-range cache; latest `op-reth` release is v2.12.0 (`op-v2.8.1-1`).\n\n## Expected fix direction\n\nMake the derived-payload revert path reusable across a moving persisted tip — e.g.:\n\n- wire bounded-range prefix accumulation (or an equivalent reusable revert cache) into the engine overlay/derived-payload builder so repeated attempts with the same anchor reuse previously computed suffixes/reverts, and/or\n- avoid an aggregate scan over the full `anchor+1..=finish` range when only the persisted tip advanced since the last failed attempt.\n\nRelated upstream issues/PRs:\n- paradigmxyz/reth#28885 — Deep reorg below the persisted tip: `forkchoiceUpdated` takes minutes\n- paradigmxyz/reth#26704 — Engine API wedged 8–18 s by synchronous changeset-cache miss fallback during payload building\n- paradigmxyz/reth#26110 — `ChangesetCache` grows unbounded when `finalized` lags far behind the tip\n- paradigmxyz/reth#28938 — perf(trie): reuse cached reverts above a changeset range (merged)\n- paradigmxyz/reth#29227 — perf(storage): reuse rewound trie reverts for snap roots (merged)\n",
+      "createdAt": "2026-12-20T20:56:28Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    }
+  ],
+  "topPRs": [
+    {
+      "id": "PR_kwDODjvEJM8AAAABYZ8v0w",
+      "title": "kona-node-service: count SafeDB derived-head write outcomes",
+      "author": "vsrupeshkumar",
+      "number": 24655,
+      "body": "Operators can track whether Kona persists each confirmed derived head with a Prometheus counter split by success and error. Cached handles record each result immediately: buffering was faster in an isolated benchmark but could lose the last error when derivation exits. This addresses the write-outcome portion of #23478; tip gauges and gap warnings are unchanged.\n\nThe standalone exporter regression passed. At 1% simulated errors, median counter overhead was 122.64 ns/event for per-write lookup, 11.87 for cached handles, and 2.29 for batching. This is counter overhead, not node throughput. The cloud build got past the missing C header and is still compiling; the Kona and dependent package tests have not yet reported results. Pinned-nightly rustfmt was unavailable in the cloud environment.\n\n![Terminal capture of the standalone regression and counter benchmark](https://raw.githubusercontent.com/vsrupeshkumar/optimism/d883d0988fbe912fc1e26d06ea89d279a941ca55/captures/safedb-counter-benchmark.png)",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-20T06:23:27Z",
+      "mergedAt": null,
+      "additions": 104,
+      "deletions": 1
+    }
+  ],
   "codeChanges": {
     "additions": 0,
     "deletions": 0,
     "files": 0,
-    "commitCount": 0
+    "commitCount": 1
   },
   "completedItems": [],
-  "topContributors": [],
-  "newPRs": 0,
+  "topContributors": [
+    {
+      "username": "vsrupeshkumar",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/289255118?u=ba0caeb1fdd2c499a4180cc9ca83f2fac29f13f3&v=4",
+      "totalScore": 19.0131586411681,
+      "prScore": 19.0131586411681,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 6.553306144334054,
+      "prScore": 6.553306144334054,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "swiftnodes",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/275502250?u=67d8a6266dfbc7500bbf26931126f3d3b620d193&v=4",
+      "totalScore": 2,
+      "prScore": 0,
+      "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    }
+  ],
+  "newPRs": 1,
   "mergedPRs": 0,
-  "newIssues": 0,
-  "closedIssues": 0,
-  "activeContributors": 0
+  "newIssues": 1,
+  "closedIssues": 1,
+  "activeContributors": 2
 }
