@@ -5,7 +5,7 @@
     "intervalType": "month"
   },
   "repository": "ethereum-optimism/superchain-ops",
-  "overview": "From 2026-12-01 to 2027-01-01, ethereum-optimism/superchain-ops had 28 new PRs (17 merged), 1 new issues, and 42 active contributors.",
+  "overview": "From 2026-12-01 to 2027-01-01, ethereum-optimism/superchain-ops had 29 new PRs (17 merged), 1 new issues, and 42 active contributors.",
   "topIssues": [
     {
       "id": "I_kwDOKIsnqM8AAAABp8i8tQ",
@@ -34,6 +34,30 @@
       "deletions": 0
     },
     {
+      "id": "PR_kwDOKIsnqM8AAAABa5mURA",
+      "title": "feat: add template to upgrade a Safe version",
+      "author": "0xarktos",
+      "number": 1682,
+      "body": "## Summary\n\nAdds a template that upgrades a Safe to a newer version, starting with 1.4.1. The Security Council needs it to move to SaferSafes, which requires Safe 1.4.1. It is the first step of the 4337 nonces work (ethereum-optimism/design-docs#399), because the Security Council can only approve with contract signatures once it stops using the `LivenessGuard`.\n\nThe move takes two transactions: this upgrade, and then the existing `MigrateToLiveness2`. They are not batched, even though it costs one more signing round, because this is a critical operation and signers can see clearly what each transaction does.\n\n## Changes\n\n- New `UpgradeSafe.sol`: makes one delegatecall to Safe's official `SafeMigration` contract, which sets the new singleton and its fallback handler. It keeps the L2 variant if the Safe uses it, and checks that the owners, threshold, modules and guard don't change. The delegatecall goes through `Multicall3Delegatecall`, as in OPCM tasks.\n- `MigrateToLiveness2.sol`: now works on the Security Council. Its `LivenessGuard` still runs around the transaction that removes it, so the template allows its storage writes and the owner addresses it stores. The calldata doesn't change.\n- New `UpgradeSafe.t.sol`: runs both transactions on a mainnet fork of the real Security Council, which then responds to a liveness challenge. It also covers the L2 variant, a second run and an unsupported version.\n- `Regression.t.sol` and a new example task, `eth/052-upgrade-safe`.\n\n## Notes\n\n- The Safe and the target version are set in the task config. The migration contract of each version is fixed in the template, because a wrong one could take over the Safe. Only 1.4.1 is supported for now.\n- Between the two transactions, the Security Council is on 1.4.1 with its current liveness module and guard.",
+      "repository": "ethereum-optimism/superchain-ops",
+      "createdAt": "2026-12-28T14:42:42Z",
+      "mergedAt": null,
+      "additions": 661,
+      "deletions": 5
+    },
+    {
+      "id": "PR_kwDOKIsnqM8AAAABbO8weg",
+      "title": "feat: support tasks that sign in a lane of the 4337 EntryPoint",
+      "author": "0xarktos",
+      "number": 1685,
+      "body": "## Summary\n\nLets a task run in a lane instead of with the nonces of the Safes, so tasks in different lanes can be signed at the same time and executed in any order. A task opts in with `lane` in its `config.toml`; it is then signed as a `SafeOp` and executed through the ERC-4337 EntryPoint v0.7 and Safe's `Safe4337Module` v0.3.0. Tasks without `lane` work exactly as before.\n\n```toml\nlane = \"u19-ink\"         # tasks with different lanes can be executed in any order\nvalidUntil = 1798761600  # required: the task can't be executed after this time, normally 21 days after it is ready to sign\nvalidAfter = 1796083200  # optional: nor before this time\nsequence = 1             # optional: place in the lane, from 0; for tasks that run after another, like a rollback\n```\n\nThe design comes from ethereum-optimism/design-docs#399, and the structure of the code from the earlier prototype in #1529.\n\n## Changes\n\n- `SafeOperation.sol` (new): builds the operation, returns the data to sign (its hash is checked against the deployed module), and packs the signatures of the child Safes' owners as contract signatures.\n- `MultisigTask.sol`: tasks with a `lane` sign and execute that operation. Both child Safes sign the same message hash, and one `execute` with all the signatures replaces the `approve` transactions. The Tenderly link simulates the same `handleOps` call.\n- `MultisigTask.sol` checks for lane tasks: the module is enabled, `validUntil` is within the next year, the place in the lane isn't used, no child Safe has a guard or is itself owned by Safes, the operation succeeded, and the root Safe didn't change. `execute` says which Safe is missing signatures and how many.\n- `StateOverrideManager.sol`: helper to add a state override, used to simulate a rollback before its task ran and for the Tenderly link.\n- `OPCMTaskBase.sol`: a lane task changes nothing in the root Safe, not even the nonce.\n- `LaneTask.t.sol` (new): a real upgrade signed by both child Safes, a single Safe task, a rollback signed in advance, and one test per check.\n\n## Notes\n\n- The module has to be enabled on the root Safe first (#1683). Safe only supports it on version 1.4.1 or newer, so the L1PAO is upgraded before that (#1682).\n- The Security Council can only approve lane tasks after its `LivenessGuard` is removed. Contract signatures don't call the guard, so it would count the signers as inactive.\n- The EntryPoint doesn't revert when an operation fails: the transaction succeeds and `UserOperationEvent` reports `success = false`. `execute` checks the event in its local run before sending. Checking it in the receipt is a follow-up for `just execute`.\n- Every operation signs a 15M gas limit, the limit tasks already have. The EntryPoint needs that gas up front, so the transaction is sent with a 16.5M gas limit, although only the gas used is paid.\n- Changes to the root Safe itself, such as its owners or modules, still need a normal task.\n- `op-txverify` doesn't support these operations yet, so no link is printed for lane tasks.\n- With `validAfter` in the future, the Tenderly link only works once that time is set in Tenderly.\n- The tests use the current versions of the Safes (1.3.0 for the L1PAO and the Security Council). The upgrade and a single Safe task also passed on a mainnet fork after moving the Safes with the templates of #1682 and #1683. Not tested yet on Sepolia or with a Ledger.\n\n## References\n\n- [ERC-4337](https://eips.ethereum.org/EIPS/eip-4337): lanes are its \"Semi-abstracted Nonce Support\".\n- [`EntryPoint.sol` v0.7](https://github.com/eth-infinitism/account-abstraction/blob/v0.7.0/contracts/core/EntryPoint.sol): time limits, gas and the result event.\n- [`Safe4337Module.sol` v0.3.0](https://github.com/safe-global/safe-modules/blob/4337/v0.3.0/modules/4337/contracts/Safe4337Module.sol) and its [audits](https://github.com/safe-global/safe-modules/blob/4337/v0.3.0/modules/4337/docs/v0.3.0/audit.md): the data that owners sign.\n- [Safe's signature format](https://github.com/safe-global/safe-smart-account/blob/v1.4.1/docs/signatures.md): how the child Safes' signatures are packed.\n- [EIP-7825](https://eips.ethereum.org/EIPS/eip-7825): the transaction gas cap behind the 16.5M gas limit.\n",
+      "repository": "ethereum-optimism/superchain-ops",
+      "createdAt": "2026-12-29T14:56:43Z",
+      "mergedAt": null,
+      "additions": 618,
+      "deletions": 13
+    },
+    {
       "id": "PR_kwDOKIsnqM8AAAABYB2uXg",
       "title": "feat: generate a reproducible bundle.json for a task",
       "author": "zkfrov",
@@ -46,47 +70,23 @@
       "deletions": 0
     },
     {
-      "id": "PR_kwDOKIsnqM8AAAABVGJAcA",
-      "title": "sep/903: U22 (OPCMUpgradeV1000) on Whitechain Sepolia",
-      "author": "donoso-eth",
-      "number": 1660,
-      "body": "## Summary\n\nUpgrade 22 (`op-contracts/v10.0.0`, template `OPCMUpgradeV1000`) for Whitechain Sepolia (chain id 1874), executed by Whitechain's ProxyAdminOwner Safe `0x044a91B182C3B4c1b645421d9a3c498Dfa7cCb85` (2-of-3) at nonce 8. Same shape as sep/127 (sepolia-devnet-6): one `upgradeSuperchain` on the chain's own SuperchainConfig, then one `upgrade`; the chain stays on SUPER_PERMISSIONED (5), is not migrated (custom gas token), and the withdrawal delays are carried forward at their current values.\n\nRehearsed end to end on 2026-12-08 on a Sepolia replica of Whitechain (chain id 18741), including the follow-up component bump and Lagoon activation; see the task README. The Lagoon timestamp for the real testnet is Whitechain's to choose and is not part of this task.\n\nDraft until Whitechain confirms the signing window. Two of the three Safe owners carry an EIP-7702 delegation; the task folder ships a `MultisigTask.sol` patch for simulating locally (not applied to the branch).\n\n---\n\n## For Task PRs\n\n**Task path**: `src/tasks/sep/903-U22-whitechain-testnet`\n\n**Tenderly simulation link**: https://dashboard.tenderly.co/TENDERLY_USERNAME/TENDERLY_PROJECT/simulator/new?draft=eyJ2IjoxLCJuZXR3b3JrIjp7ImlkIjoiMTExNTUxMTEifSwicm93Ijp7ImNvbnRyYWN0QWRkcmVzcyI6IjB4MDQ0YTkxQjE4MkMzQjRjMWI2NDU0MjFkOWEzYzQ5OERmYTdjQ2I4NSIsImZyb20iOiIweGE5NDdDZTkyNDE1ZEFBMDczNkZmMTE4NkI3MDQyNTRFNUI3QzhBRjQiLCJpbnB1dERhdGFUeXBlIjoicmF3Iiwic3RhdGVPdmVycmlkZXMiOlt7ImNvbnRyYWN0QWRkcmVzcyI6IjB4MDQ0YTkxQjE4MkMzQjRjMWI2NDU0MjFkOWEzYzQ5OERmYTdjQ2I4NSIsImJhbGFuY2UiOiIiLCJzdG9yYWdlIjpbeyJrZXkiOiIweDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDQiLCJ2YWx1ZSI6IjB4MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMSJ9XX1dfX0\n\n### Simulation Checklist\n\n- [x] I have run a Tenderly simulation for this task\n- [x] I have reviewed and understand all state changes in the simulation\n- [x] I have verified that every state change reflects the **exact expected value** (e.g., if setting an `absolutePrestate`, confirm the precise `bytes32` hash matches expectations)\n- [x] All state changes match the expected behavior documented in `VALIDATION.md`\n- [x] I can explain every state diff to reviewers and signers\n\n### Task Checklist\n\n- [x] `README.md` is complete with accurate task description\n- [x] `VALIDATION.md` documents expected state changes with correct domain/message hashes\n- [x] Task status is set appropriately\n- [x] All TODOs in generated files have been addressed\n\n---\n\n## Additional context\n\n- Validator output is asserted to be exactly `OVERRIDES-L1PAOMULTISIG,OVERRIDES-CHALLENGER,SYSCON-130,DF-60` (chain-specific PAO and challenger override, own SuperchainConfig, permissioned-only factory).\n- The seven new implementation addresses in the state diff equal `OPCM.implementations()` of `0x91C167C7AfBd0D0ACc0AA7e4525e90B5CCcb76A7` (10.0.0).\n- No DisputeGameFactory or SuperchainConfig write: both already at the v10 versions.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
-      "repository": "ethereum-optimism/superchain-ops",
-      "createdAt": "2026-12-08T10:35:21Z",
-      "mergedAt": null,
-      "additions": 432,
-      "deletions": 0
-    },
-    {
-      "id": "PR_kwDOKIsnqM8AAAABWLIZNQ",
-      "title": "feat: add task tracker file and CI check for new task entries",
-      "author": "0xOneTony",
-      "number": 1666,
-      "body": "## Summary\n\nAdds `src/tasks/tracker.toml`: one file that plans every task, on every network, before its task PR is opened. The tracker only plans tasks; status stays in each task's README.\n\n## Tracker\n\n- Each `[[task]]` entry records:\n  - `id`: the task's folder path, e.g. `eth/098-my-task`;\n  - `summary`, `templateName`, `chainIds`, `safes`;\n  - `signingWindow` and `targetExecution`;\n  - `author`, `facilitator`, and at least two `reviewers`.\n- Optional fields: `after`, `contingencyFor`, `release`, `governance`, `waitingPeriod`.\n- The file has a commented template to copy, and `docs/NEW_TASK_GUIDE.md` has a worked example.\n- `[cutoff]` keeps old tasks out of scope: entries are required only above eth 97 and sep 135.\n\n## Check\n\n`src/script/check-task-tracker.sh` (`just check-tracker` locally, `check_task_tracker` in CI) fails when:\n\n- a task folder above its network's cut-off has no entry;\n- a required field is missing, empty, `TODO`, or the wrong type;\n- two entries share an id, or two tasks share a number on the same network (a plan reserves its number before the folder exists);\n- an entry's `templateName` or chain IDs (in order) differ from its task's `config.toml`.\n\n`test/script/test-check-task-tracker.sh` covers these cases on a temporary task tree, and runs in the same CI job.\n\n## Docs\n\n`AGENTS.md` and `docs/NEW_TASK_GUIDE.md` now start task authoring with the tracker entry.",
-      "repository": "ethereum-optimism/superchain-ops",
-      "createdAt": "2026-12-11T21:04:30Z",
-      "mergedAt": null,
-      "additions": 421,
-      "deletions": 8
-    },
-    {
-      "id": "PR_kwDOKIsnqM8AAAABa3kOgA",
-      "title": "feat: add template to move the Security Council to Safe 1.4.1 and SaferSafes",
+      "id": "PR_kwDOKIsnqM8AAAABa9V28Q",
+      "title": "feat: add template to enable the Safe 4337 module",
       "author": "0xarktos",
-      "number": 1681,
-      "body": "## Summary\n\nAdds a template that moves the Security Council Safe from 1.3.0 to 1.4.1 and from its current `LivenessModule` and `LivenessGuard` to SaferSafes, in one transaction. No mainnet or Sepolia task is included.\n\nThis is the first step of the 4337 nonces work ([design-docs#399](https://github.com/ethereum-optimism/design-docs/pull/399)). The Security Council can only approve with contract signatures after it stops using the `LivenessGuard`, and SaferSafes requires Safe 1.4.1.\n\n**How it works.** The Safe delegatecalls `Multicall3Delegatecall`, as OPCM tasks do, which runs two steps in order:\n\n1. Safe's [`SafeMigration`](https://github.com/safe-global/safe-smart-account/blob/v1.4.1-3/contracts/libraries/SafeMigration.sol) sets the 1.4.1 singleton and its fallback handler. It keeps the L2 variant if the Safe uses it, as the Security Council does on Sepolia.\n2. `Multicall3` makes the same four calls as `MigrateToLiveness2`: remove the guard, enable SaferSafes, configure its liveness module, and disable the old one.\n\n**What to review**\n\n- `SafeUpgradeTaskBase`: the upgrade and the `Multicall3Delegatecall` plumbing. It is separate so that the template that enables 4337 on the L1ProxyAdminOwner can reuse it.\n- `UpgradeSafeToSaferSafes`: the SaferSafes calls. It refuses a Safe with any module or guard it doesn't expect, and afterwards checks the singleton, version, owners, threshold, modules, guard, fallback handler and liveness configuration.\n\n**Tests**, on a mainnet fork against the real Security Council Safe:\n\n- The Foundation Upgrade Safe challenges the Security Council after the move, and the Security Council responds.\n- A Safe on the L2 singleton stays on the L2 variant.\n- The task refuses to run twice, or with an unknown module.\n- Regression test and example task.\n\n---\n\n## Additional context\n\n- The design doc uses two templates here, a version upgrade and then `MigrateToLiveness2`. This does both in one transaction, so the Security Council signs once and is never on 1.4.1 with the old liveness module. `MigrateToLiveness2` is unchanged.\n- op-txverify already decodes this transaction, but shows the four SaferSafes calls as unknown functions with their raw data.\n- Not tested on a Sepolia fork, or in Tenderly. The L2 variant is covered by a mainnet fork test that sets the L2 singleton on the Safe.\n- The full regression suite passes in CI.\n\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_",
+      "number": 1683,
+      "body": "## Summary\n\nAdds a template that enables Safe's 4337 module on a Safe, so that it can execute tasks with ERC-4337 nonces. It is for the L1ProxyAdminOwner and the Foundation Upgrade Safe, with one task each. It is the second step of the 4337 nonces work (ethereum-optimism/design-docs#399).\n\nStacked on #1682, because the L1ProxyAdminOwner has to run `UpgradeSafe` first.\n\n## Changes\n\n- New `EnableSafe4337Module.sol`: enables the module and sets it as the fallback handler, which the EntryPoint needs to validate operations. It refuses a Safe that is not on 1.4.1, has a guard, or has a custom fallback handler. Afterwards it checks that the version, owners, threshold and other modules didn't change.\n- `DisableModule.sol`: now works on a Safe that keeps other modules, such as the Foundation Upgrade Safe with SaferSafes. Only one check changes, and the calldata stays the same.\n- New `EnableSafe4337Module.t.sol`: runs the full rollout on a mainnet fork of the real Safes. The L1ProxyAdminOwner then executes an operation approved with contract signatures from its two owners, and the Foundation Upgrade Safe executes one of its own. No Safe nonce moves, and the module is then disabled on both.\n- `Regression.t.sol` and a new example task, `eth/053-enable-safe-4337-module`.\n\n## Notes\n\n- The addresses of the module and the EntryPoint are fixed in the template, because a wrong module could take over the Safe.\n- Regular transactions with the Safe nonce keep working.\n- Building and signing operations is not included. Tasks can't use the new nonces until that tooling exists.\n- No mainnet or Sepolia task is included. Not tested on a Sepolia fork or in Tenderly.",
       "repository": "ethereum-optimism/superchain-ops",
-      "createdAt": "2026-12-28T12:42:11Z",
+      "createdAt": "2026-12-28T18:21:55Z",
       "mergedAt": null,
-      "additions": 408,
-      "deletions": 0
+      "additions": 454,
+      "deletions": 4
     }
   ],
   "codeChanges": {
     "additions": 4369,
     "deletions": 591,
     "files": 114,
-    "commitCount": 80
+    "commitCount": 86
   },
   "completedItems": [
     {
@@ -439,22 +439,22 @@
       "summary": null
     },
     {
+      "username": "0xarktos",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
+      "totalScore": 264.0096524937656,
+      "prScore": 232.50965249376557,
+      "issueScore": 0,
+      "reviewScore": 31.5,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "bitwiseguy",
       "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
       "totalScore": 256.4240712906486,
       "prScore": 164.4240712906486,
       "issueScore": 0,
       "reviewScore": 92,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "0xarktos",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
-      "totalScore": 233.88742900839844,
-      "prScore": 202.38742900839844,
-      "issueScore": 0,
-      "reviewScore": 31.5,
       "commentScore": 0,
       "summary": null
     },
@@ -541,8 +541,8 @@
     {
       "username": "nove-superchain-registry",
       "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
-      "totalScore": 157.11607016298686,
-      "prScore": 157.11607016298686,
+      "totalScore": 163.6693763073209,
+      "prScore": 163.6693763073209,
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0,
@@ -794,6 +794,26 @@
       "totalScore": 36.615552112510656,
       "prScore": 34.41555211251065,
       "issueScore": 2,
+      "reviewScore": 0,
+      "commentScore": 0.2,
+      "summary": null
+    },
+    {
+      "username": "crypto-mma",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/364074674?u=1401ef803fcf340908ea7b09192ef5364af1f848&v=4",
+      "totalScore": 32.659574905170935,
+      "prScore": 32.659574905170935,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "AryaSingh22",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/138510479?u=bc70a0a55e8467b8b662a8991efaf95591acd63e&v=4",
+      "totalScore": 31.30319808411231,
+      "prScore": 31.10319808411231,
+      "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 0.2,
       "summary": null
@@ -1309,7 +1329,7 @@
       "summary": null
     }
   ],
-  "newPRs": 28,
+  "newPRs": 29,
   "mergedPRs": 17,
   "newIssues": 1,
   "closedIssues": 0,
