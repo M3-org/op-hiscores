@@ -5,17 +5,133 @@
     "intervalType": "day"
   },
   "repository": "ethereum-optimism/infra",
-  "overview": "From 2026-12-30 to 2026-12-31, ethereum-optimism/infra had 0 new PRs (0 merged), 0 new issues, and 0 active contributors.",
+  "overview": "From 2026-12-30 to 2026-12-31, ethereum-optimism/infra had 3 new PRs (2 merged), 0 new issues, and 5 active contributors.",
   "topIssues": [],
-  "topPRs": [],
+  "topPRs": [
+    {
+      "id": "PR_kwDOL-xLQ88AAAABbbEr2w",
+      "title": "fix(proxyd): give the consensus poller its own concurrency limit",
+      "author": "sjonpaulbrown",
+      "number": 866,
+      "body": "## Summary\n- The consensus poller's health checks (`ForwardRPC`: block number, peer count, sync status) were routed through the same `LimitedHTTPClient`, and so the same concurrency-limiter semaphore, as regular client-serving traffic. A burst of client traffic saturating that semaphore could also starve the poller's own requests, leaving it unable to confirm backend health at exactly the moment that matters most.\n- `Backend` now has a second `LimitedHTTPClient`, `pollerClient`, built with its own independently-sized semaphore and sharing only the backend's transport/dial/TLS settings. `ForwardRPC` — used exclusively by the consensus poller — now goes through `pollerClient` instead of `client`, so poller traffic can never contend with client traffic for admission, in either direction.\n- `doForward` is unchanged for all existing callers; the shared logic is now parameterized as `doForwardWithClient`, with `doForward` as a thin wrapper preserving the original behavior.\n- The poller's concurrency limit defaults to 10 (`defaultPollerConcurrencyLimit`) and is configurable via `backend.poller_concurrency_limit` in config, or per-backend via `WithPollerConcurrencyLimit` — not a fixed constant, so future call patterns that need more poller concurrency per backend aren't stuck without a knob to raise it.\n\n## Test plan\n- [x] `go build ./...`\n- [x] `go vet ./...`\n- [x] `go test ./...` (unit + integration)\n- [x] `TestPollerAndClientSemaphoresAreIndependent`: exhausts each semaphore in turn and confirms the other's traffic is unaffected.\n- [x] `TestWithPollerConcurrencyLimit`: confirms the config override takes effect and a non-positive value is a no-op.\n- [x] Updated `TestSemaphoreTimeoutNotCountedAsBackendError` and the `TestVerifyCLOutputRoots_*` suite, which exercised the poller path through the (now separate) semaphore/timeout.",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-12-30T04:24:50Z",
+      "mergedAt": "2026-12-30T13:06:08Z",
+      "additions": 117,
+      "deletions": 22
+    },
+    {
+      "id": "PR_kwDOL-xLQ88AAAABbbET2A",
+      "title": "fix(proxyd): exclude concurrency-limiter queue wait from backend latency",
+      "author": "sjonpaulbrown",
+      "number": 865,
+      "body": "## Summary\r\n- `Backend.doForward` started its latency timer before `DoLimited` acquired a slot from the backend's concurrency-limiter semaphore, so time spent queued for admission under load was recorded as backend latency.\r\n- A backend that was never actually slow could cross `maxLatencyThreshold` purely from queue depth, get marked unhealthy, and be banned from consensus — removing capacity at exactly the moment demand is highest.\r\n- `DoLimited` now takes an `onAcquired` callback, invoked once a request is actually admitted (immediately if no semaphore is configured, otherwise after `Acquire` succeeds). `doForward` starts its latency timer there instead, so recorded latency reflects only the real network round trip.\r\n",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-12-30T04:24:20Z",
+      "mergedAt": "2026-12-30T13:06:07Z",
+      "additions": 47,
+      "deletions": 7
+    },
+    {
+      "id": "PR_kwDOL-xLQ88AAAABbkv3iw",
+      "title": "feat(proxyd): make the backend health window configurable",
+      "author": "sjonpaulbrown",
+      "number": 868,
+      "body": "## Summary\nproxyd averages each backend's latency and error rate over a sliding window that is fixed at 5 minutes, and checks them against `max_latency_threshold` and `max_error_rate_threshold`. This PR adds a `[backend]` option, `health_window`, to set that window. The default stays `5m`, so nothing changes unless it's set.\n\n## Why\nWhen the consensus poller bans a backend for failing those thresholds, the ban can't end until the 5-minute window clears, however short `consensus_ban_period` is:\n\n1. While a backend is banned, it gets no traffic and the poller skips it, so no new latency or error samples arrive.\n2. When `consensus_ban_period` expires, `UpdateBackend` calls `IsHealthy()`. That still averages over the stale samples, fails again, and bans the backend for another period.\n3. So the backend stays banned until its bad samples age out of the window: about 5 minutes after the last bad sample, even after it has fully recovered. With `consensus_ban_period = \"1m\"`, that's five or more back-to-back bans.\n\nA shorter `health_window` lets a backend that has recovered back into consensus sooner. The tradeoff is that the thresholds look at less history, so a backend that is only intermittently slow is judged on a shorter sample.\n\n## Changes\n- `[backend] health_window` (TOML duration). Applies to all three windows behind the health checks: latency, request count and intermittent errors. Values under 1s keep the default, since the windows use 1s buckets.\n- `WithHealthWindow` backend option.\n- Documented in `example.config.toml`, with a CHANGELOG entry under Minor Changes.\n\n## Test plan\n- [x] `TestWithHealthWindow`: a 30s latency sample fails `IsHealthy`, and with a 1s window it passes again once the sample ages out. A window under 1s keeps the default.\n- [x] `go test ./...` (unit and integration), `go vet`, `golangci-lint` (0 issues), `gofmt`.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n",
+      "repository": "ethereum-optimism/infra",
+      "createdAt": "2026-12-30T15:30:14Z",
+      "mergedAt": null,
+      "additions": 40,
+      "deletions": 0
+    }
+  ],
   "codeChanges": {
-    "additions": 0,
-    "deletions": 0,
-    "files": 0,
-    "commitCount": 0
+    "additions": 164,
+    "deletions": 29,
+    "files": 9,
+    "commitCount": 7
   },
-  "completedItems": [],
+  "completedItems": [
+    {
+      "title": "fix(proxyd): give the consensus poller its own concurrency limit",
+      "prNumber": 866,
+      "type": "bugfix",
+      "body": "## Summary\n- The consensus poller's health checks (`ForwardRPC`: block number, peer count, sync status) were routed through the same `LimitedHTTPClient`, and so the same concurrency-limiter semaphore, as regular client-serving traffic. A bu",
+      "files": [
+        "proxyd/CHANGELOG.md",
+        "proxyd/backend.go",
+        "proxyd/backend_test.go",
+        "proxyd/config.go",
+        "proxyd/consensus_poller.go",
+        "proxyd/consensus_poller_cl.go",
+        "proxyd/example.config.toml",
+        "proxyd/integration_tests/rpc_calls_test.go",
+        "proxyd/proxyd.go"
+      ]
+    },
+    {
+      "title": "fix(proxyd): exclude concurrency-limiter queue wait from backend latency",
+      "prNumber": 865,
+      "type": "bugfix",
+      "body": "## Summary\r\n- `Backend.doForward` started its latency timer before `DoLimited` acquired a slot from the backend's concurrency-limiter semaphore, so time spent queued for admission under load was recorded as backend latency.\r\n- A backend tha",
+      "files": [
+        "proxyd/CHANGELOG.md",
+        "proxyd/backend.go",
+        "proxyd/backend_test.go"
+      ]
+    }
+  ],
   "topContributors": [
+    {
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 101.9341068797035,
+      "prScore": 101.9341068797035,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "ThomasRitaine",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/43563793?u=c5b01f6a7989f92b2b784d2bc3ff1c1e4300158a&v=4",
+      "totalScore": 54.80751167193631,
+      "prScore": 48.80751167193631,
+      "issueScore": 6,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xiamflux",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
+      "totalScore": 40.08939650691849,
+      "prScore": 40.08939650691849,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xarktos",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
+      "totalScore": 29.480812070809108,
+      "prScore": 29.480812070809108,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "geoknee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
+      "totalScore": 19.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 19.5,
+      "commentScore": 0,
+      "summary": null
+    },
     {
       "username": "crypto-mma",
       "avatarUrl": "https://avatars.githubusercontent.com/u/364074674?u=1401ef803fcf340908ea7b09192ef5364af1f848&v=4",
@@ -25,11 +141,31 @@
       "reviewScore": 0,
       "commentScore": 0,
       "summary": null
+    },
+    {
+      "username": "mark1996211",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/342449966?v=4",
+      "totalScore": 10,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 6.553306144334054,
+      "prScore": 6.553306144334054,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
     }
   ],
-  "newPRs": 0,
-  "mergedPRs": 0,
+  "newPRs": 3,
+  "mergedPRs": 2,
   "newIssues": 0,
   "closedIssues": 0,
-  "activeContributors": 0
+  "activeContributors": 5
 }

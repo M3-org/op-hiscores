@@ -5,7 +5,7 @@
     "intervalType": "month"
   },
   "repository": "ethereum-optimism/superchain-ops",
-  "overview": "From 2026-12-01 to 2027-01-01, ethereum-optimism/superchain-ops had 29 new PRs (17 merged), 1 new issues, and 42 active contributors.",
+  "overview": "From 2026-12-01 to 2027-01-01, ethereum-optimism/superchain-ops had 31 new PRs (17 merged), 1 new issues, and 43 active contributors.",
   "topIssues": [
     {
       "id": "I_kwDOKIsnqM8AAAABp8i8tQ",
@@ -21,6 +21,18 @@
     }
   ],
   "topPRs": [
+    {
+      "id": "PR_kwDOKIsnqM8AAAABblAKbg",
+      "title": "feat(template): add OPCMUpgradeV1100 for U23 with an optional bridge hook",
+      "author": "0xiamflux",
+      "number": 1686,
+      "body": "## Summary\n\nAdds `OPCMUpgradeV1100`, the U23 template (op-contracts/v11.0.0, OPContractsManagerV2 11.0.3). It is `OPCMUpgradeV1000` ported to v11, plus an optional per-chain `bridgeHook`:\n\n- `upgrade()` from v10 to v11, plus re-runs on v11 chains, migrated or not. Game and respected-type handling is unchanged from V1000.\n- A chain with `bridgeHook` gets the `overrides.cfg.bridgeHook` instruction, which sets that hook on its portal. A chain without it keeps the portal's current hook. The instruction is not sent, so its calldata keeps the same shape as V1000's.\n\n## Safety checks\n\nBefore the upgrade, per chain:\n- A new hook is set only on a portal with no hook; leaving `bridgeHook` out keeps the current one. See \"Replacing a hook\" below.\n- A new hook must have code, and its `portal()` must be the chain's portal. So the template only wires hooks that expose `portal()` which in practice is a ComplianceModule.\n- A chain that will have a hook after the upgrade must not have `CUSTOM_GAS_TOKEN` or `INTEROP` enabled.\n- It must not carry pre-Bedrock history: the five superchain-registry chains whose L2 genesis is not block 0 (OP Mainnet, Boba Mainnet, Boba Sepolia, Celo, Whitechain; ethereum-optimism/optimism#24397). A unit test keeps the list equal to the registry.\n- The OPCM is exactly `11.0.3` with no dev features, and `isPermittedUpgradeSequence` holds for every chain.\n- V1000's checks carry over unchanged: config rules, bonds carried forward, registry prestates, identical configs on a shared factory, legacy games retired, lockbox, and the `skipUpgradeSuperchain` gate.\n\nAfter the upgrade, per chain:\n- A chain with `bridgeHook` must fulfill `portal.bridgeHook() == hook` and `hook.portal() == portal`.\n- Any other chain must keep the portal's hook unchanged.\n- V1000's checks carry over and the StandardValidator reports `PORTAL-110` for any portal with a hook, so a hooked chain's `expectedValidationErrors` includes it, whether the hook is new or kept.\n\nSetting a hook writes only the portal (slot 65 `bridgeHook` and slot 2 `_publishedParams`) and never calls the hook, so the storage-write allowlist is unchanged.\n\n## Verification\n\nExample tasks on Sepolia at block `12439370`, using the live rc.1 OPCM (`0xADaaE164A3606235D5B2cc651E7c9ECAD15bD806`, `11.0.3`):\n\n| Example | Chains | Covers |\n|---|---|---|\n| `sep/050-opcm-upgrade-v1100` | Ink Sepolia, Soneium Minato | v10 → v11; hook set on Ink (`PORTAL-110`), none on Minato |\n| `sep/051-opcm-upgrade-v1100-interop` | Unichain Sepolia, OP Sepolia (migrated INTEROP pair) | v10 → v11 on migrated chains, no hooks |\n\n050's hook is an unwired ComplianceModule from `op-contracts/v11.0.0-rc.1` (`0x8bF9845dD1D705dE016cd6D09c4b466473E4C447`). It was deployed and configured for Ink Sepolia's portal at blocks 12439363 and 12439365. Nothing on Ink changed.\n\n050's state diff:\n- both portals upgraded from 7.5.1 to 7.13.0, and both L1StandardBridges upgraded;\n- on Ink only, the portal's slot 65 set to the hook and slot 2 written;\n- each SystemConfig's `lastUsedOPCM`, and the Safe nonce.\n\n051 has no portal hook writes and no changes to the shared contracts.\n\nTests:\n- `test/template/OPCMUpgradeV1100.t.sol`: V1000's config-rule and encoding tests, the pre-Bedrock list against the registry, and the hook instruction encoding.\n- `test/template/OPCMUpgradeV1100Setup.t.sol`: V1000's setup guards on 050, plus the sequence check and every hook check. INTEROP comes from the real 051 chains; \"bound to another portal\" uses the real module on Minato.\n- `test/integration/OPCMUpgradeV1100BridgeHook.t.sol`: runs 050, then checks:\n  - the wiring;\n  - a user deposit through Ink is held, and the ProxyAdmin owner's is not;\n  - a re-run without `bridgeHook` keeps the hook, still with `PORTAL-110`;\n  - a re-run setting the hook again is refused.\n- `test/tasks/Regression.t.sol`: calldata and data to sign for 050 and 051.\n\nGas for a single Safe execution with 2 chains, against the 15M cap MultisigTask enforces:\n\n| Task | Gas |\n|---|---|\n| 050, hook on one chain | 2.72M |\n| 051, migrated pair | 2.58M |\n\n## Template Limitations\n\nWhen using `fallbackAddressesJsonPath` for custom chains, manually verify each chain has no pre-Bedrock withdrawals before configuring a bridge hook.\n\n## Notes\n\n- **Replacing a hook is not supported by the template:** this is the regular upgrade template. It only sets a hook on a portal that has none, and refuses a `bridgeHook` on a portal that already has one. Replacing a hook is its own process. It needs its own procedure and task, outside the regular upgrade.\n- **Release follow-up:** the version pin and the examples target rc.1. For the final release, or a later rc deployed on Sepolia:\n  - update the pin in `_loadOPCM` and the `Supports:` line;\n  - update the examples' OPCM address, fork block and regression data;\n  - redeploy 050's hook fixture if the module changes;\n  - add the release to the superchain-registry standard versions.\n- **VALIDATION.md for real U23 tasks:** the state-diff printer predates v11. It labels portal slot 2 as `__gap` and leaves slot 65 undecoded, so a hooked chain's VALIDATION.md must describe both by hand.\n- **Pre-Bedrock list:** it only covers registry chains. For a chain outside the registry, check its Bedrock genesis before setting a hook.\n\nCloses #1678 ",
+      "repository": "ethereum-optimism/superchain-ops",
+      "createdAt": "2026-12-30T15:45:13Z",
+      "mergedAt": null,
+      "additions": 2171,
+      "deletions": 0
+    },
     {
       "id": "PR_kwDOKIsnqM8AAAABQJcurw",
       "title": "U22 task scaffold: upgrade, migrate, ZK (staging, Sepolia, Mainnet) + Bitpanda 1-day withdrawals draft",
@@ -54,7 +66,7 @@
       "repository": "ethereum-optimism/superchain-ops",
       "createdAt": "2026-12-29T14:56:43Z",
       "mergedAt": null,
-      "additions": 618,
+      "additions": 629,
       "deletions": 13
     },
     {
@@ -68,25 +80,13 @@
       "mergedAt": null,
       "additions": 605,
       "deletions": 0
-    },
-    {
-      "id": "PR_kwDOKIsnqM8AAAABa9V28Q",
-      "title": "feat: add template to enable the Safe 4337 module",
-      "author": "0xarktos",
-      "number": 1683,
-      "body": "## Summary\n\nAdds a template that enables Safe's 4337 module on a Safe, so that it can execute tasks with ERC-4337 nonces. It is for the L1ProxyAdminOwner and the Foundation Upgrade Safe, with one task each. It is the second step of the 4337 nonces work (ethereum-optimism/design-docs#399).\n\nStacked on #1682, because the L1ProxyAdminOwner has to run `UpgradeSafe` first.\n\n## Changes\n\n- New `EnableSafe4337Module.sol`: enables the module and sets it as the fallback handler, which the EntryPoint needs to validate operations. It refuses a Safe that is not on 1.4.1, has a guard, or has a custom fallback handler. Afterwards it checks that the version, owners, threshold and other modules didn't change.\n- `DisableModule.sol`: now works on a Safe that keeps other modules, such as the Foundation Upgrade Safe with SaferSafes. Only one check changes, and the calldata stays the same.\n- New `EnableSafe4337Module.t.sol`: runs the full rollout on a mainnet fork of the real Safes. The L1ProxyAdminOwner then executes an operation approved with contract signatures from its two owners, and the Foundation Upgrade Safe executes one of its own. No Safe nonce moves, and the module is then disabled on both.\n- `Regression.t.sol` and a new example task, `eth/053-enable-safe-4337-module`.\n\n## Notes\n\n- The addresses of the module and the EntryPoint are fixed in the template, because a wrong module could take over the Safe.\n- Regular transactions with the Safe nonce keep working.\n- Building and signing operations is not included. Tasks can't use the new nonces until that tooling exists.\n- No mainnet or Sepolia task is included. Not tested on a Sepolia fork or in Tenderly.",
-      "repository": "ethereum-optimism/superchain-ops",
-      "createdAt": "2026-12-28T18:21:55Z",
-      "mergedAt": null,
-      "additions": 454,
-      "deletions": 4
     }
   ],
   "codeChanges": {
     "additions": 4369,
     "deletions": 591,
     "files": 114,
-    "commitCount": 86
+    "commitCount": 100
   },
   "completedItems": [
     {
@@ -389,6 +389,16 @@
       "summary": null
     },
     {
+      "username": "geoknee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
+      "totalScore": 354.72790659294947,
+      "prScore": 207.54990659294944,
+      "issueScore": 4,
+      "reviewScore": 142,
+      "commentScore": 1.178,
+      "summary": null
+    },
+    {
       "username": "Wazabie",
       "avatarUrl": "https://avatars.githubusercontent.com/u/48911235?u=a3ae7a5fe8f04676a02d733b8d8b1df425633cc2&v=4",
       "totalScore": 350.6230007310201,
@@ -399,13 +409,23 @@
       "summary": null
     },
     {
-      "username": "geoknee",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
-      "totalScore": 335.22790659294947,
-      "prScore": 207.54990659294944,
-      "issueScore": 4,
-      "reviewScore": 122.5,
-      "commentScore": 1.178,
+      "username": "0xiamflux",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
+      "totalScore": 310.3820790127611,
+      "prScore": 195.48207901276112,
+      "issueScore": 2,
+      "reviewScore": 112.5,
+      "commentScore": 0.4,
+      "summary": null
+    },
+    {
+      "username": "0xarktos",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
+      "totalScore": 293.4904645645747,
+      "prScore": 261.99046456457467,
+      "issueScore": 0,
+      "reviewScore": 31.5,
+      "commentScore": 0,
       "summary": null
     },
     {
@@ -429,32 +449,22 @@
       "summary": null
     },
     {
-      "username": "0xiamflux",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
-      "totalScore": 270.2926825058426,
-      "prScore": 155.39268250584263,
-      "issueScore": 2,
-      "reviewScore": 112.5,
-      "commentScore": 0.4,
-      "summary": null
-    },
-    {
-      "username": "0xarktos",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
-      "totalScore": 264.0096524937656,
-      "prScore": 232.50965249376557,
-      "issueScore": 0,
-      "reviewScore": 31.5,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
       "username": "bitwiseguy",
       "avatarUrl": "https://avatars.githubusercontent.com/u/35908605?u=66116d982611a681a8a71a9ac3e3f3d0a7df4e69&v=4",
       "totalScore": 256.4240712906486,
       "prScore": 164.4240712906486,
       "issueScore": 0,
       "reviewScore": 92,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 253.42028238509727,
+      "prScore": 194.92028238509727,
+      "issueScore": 0,
+      "reviewScore": 58.5,
       "commentScore": 0,
       "summary": null
     },
@@ -519,6 +529,16 @@
       "summary": null
     },
     {
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 170.22268245165495,
+      "prScore": 170.22268245165495,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "sbvegan",
       "avatarUrl": "https://avatars.githubusercontent.com/u/85043086?u=adbe0ee2757d660d7cf1ca6756ede0ba598c7be8&v=4",
       "totalScore": 167.27003580266904,
@@ -539,26 +559,6 @@
       "summary": null
     },
     {
-      "username": "nove-superchain-registry",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
-      "totalScore": 163.6693763073209,
-      "prScore": 163.6693763073209,
-      "issueScore": 0,
-      "reviewScore": 0,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
-      "username": "sjonpaulbrown",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
-      "totalScore": 151.48617550539376,
-      "prScore": 92.98617550539377,
-      "issueScore": 0,
-      "reviewScore": 58.5,
-      "commentScore": 0,
-      "summary": null
-    },
-    {
       "username": "mintlify",
       "avatarUrl": "https://avatars.githubusercontent.com/in/222410?v=4",
       "totalScore": 146.8090785050437,
@@ -566,6 +566,16 @@
       "issueScore": 0,
       "reviewScore": 0,
       "commentScore": 1.416,
+      "summary": null
+    },
+    {
+      "username": "nove-renovate",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 135.12117440245189,
+      "prScore": 134.78117440245188,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0.33999999999999997,
       "summary": null
     },
     {
@@ -599,16 +609,6 @@
       "summary": null
     },
     {
-      "username": "nove-renovate",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
-      "totalScore": 101.63223667629518,
-      "prScore": 101.29223667629518,
-      "issueScore": 0,
-      "reviewScore": 0,
-      "commentScore": 0.33999999999999997,
-      "summary": null
-    },
-    {
       "username": "ridloabelian",
       "avatarUrl": "https://avatars.githubusercontent.com/u/4745505?u=089a42982d639db21718e7246dc4e4210326e242&v=4",
       "totalScore": 98.68230681196846,
@@ -620,7 +620,7 @@
     },
     {
       "username": "rjaysolamo",
-      "avatarUrl": "https://avatars.githubusercontent.com/u/227356789?u=29115492669672360521b690a3d498dbd6719a15&v=4",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/227356789?u=dd9a82a106736985e3bec0f19a6ba14d71bba5a1&v=4",
       "totalScore": 92.93127328945927,
       "prScore": 92.39127328945926,
       "issueScore": 0,
@@ -704,6 +704,16 @@
       "totalScore": 55.08080578025837,
       "prScore": 55.08080578025837,
       "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "ThomasRitaine",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/43563793?u=c5b01f6a7989f92b2b784d2bc3ff1c1e4300158a&v=4",
+      "totalScore": 54.80751167193631,
+      "prScore": 48.80751167193631,
+      "issueScore": 6,
       "reviewScore": 0,
       "commentScore": 0,
       "summary": null
@@ -1029,6 +1039,16 @@
       "summary": null
     },
     {
+      "username": "mark1996211",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/342449966?v=4",
+      "totalScore": 10,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
       "username": "xiguahahaha",
       "avatarUrl": "https://avatars.githubusercontent.com/u/185205846?v=4",
       "totalScore": 9.954955074527657,
@@ -1329,9 +1349,9 @@
       "summary": null
     }
   ],
-  "newPRs": 29,
+  "newPRs": 31,
   "mergedPRs": 17,
   "newIssues": 1,
   "closedIssues": 0,
-  "activeContributors": 42
+  "activeContributors": 43
 }

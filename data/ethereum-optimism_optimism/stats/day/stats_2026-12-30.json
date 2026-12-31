@@ -5,9 +5,58 @@
     "intervalType": "day"
   },
   "repository": "ethereum-optimism/optimism",
-  "overview": "From 2026-12-30 to 2026-12-31, ethereum-optimism/optimism had 1 new PRs (0 merged), 0 new issues, and 1 active contributors.",
-  "topIssues": [],
+  "overview": "From 2026-12-30 to 2026-12-31, ethereum-optimism/optimism had 3 new PRs (0 merged), 3 new issues, and 4 active contributors.",
+  "topIssues": [
+    {
+      "id": "I_kwDODjvEJM8AAAABt-J07Q",
+      "title": "op-supernode: stale cold-start backfilled logsDB after L1 reorg can deny valid blocks",
+      "author": "ThomasRitaine",
+      "number": 24668,
+      "repository": "ethereum-optimism/optimism",
+      "body": "During cold start (when `verifiedDB` is empty and `logBackfillDepth > 0`), `advanceColdStartInit` seals `[commonStart, T_0 - 1]` into each chain's `logsDB`. `FirstSafeHeadTimestamp` only requires `status.CurrentL1.Number > l1.Number` (`op-supernode/supernode/chain_container/chain_container.go:549`), and `reconcileLogsDBTail` is only called inside `backfillChain` (`op-supernode/supernode/activity/interop/log_backfill.go:177`).\n\nIf an L1 reorg replaces canonical L2 blocks in `[commonStart, T_0 - 1]` before `T_0` commits to `verifiedDB`:\n\n- `observeRound` skips the `obs.LastVerified.L1Inclusion` check because `obs.LastVerified == nil` (`interop.go:641-651`).\n- `SameL1Chain(obs.L1Heads)` succeeds once all chains move to the new fork (`interop.go:668-676`).\n- `progressAndRecord` skips `DecisionRewind` while `obs.LastVerifiedTS == nil` (`interop.go:558-560`).\n\nVerification at `T_0` then reads the stale pre-reorg `logsDB`:\n\n1. If the new fork introduces a valid initiating message absent from the stale `logsDB`, `verifyExecutingMessage` returns `ErrInvalidMessage` and emits `DecisionInvalidate`. That writes a valid canonical block into bbolt `denylist.db` and rewinds the EL, with no self-heal or operator prune command.\n2. If the new fork removes an initiating message that was present in the stale `logsDB`, `DecisionAdvance` is persisted to the WAL and `persistFrontierLogs` fails with `ErrParentHashMismatch` on every retry.\n\nWith the current code default `--verifier.l1-confs=0` (`op-node/flags/flags.go:256`), a 1-2 block L1 reorg during cold start (or after wiping `VerifiedAtTimestamp.db` and `chain-<id>` logs DBs during `ErrRewindPastBackfill` recovery) hits this window. With the docs-recommended `--vn.all.verifier.l1-confs=4` (`#24626`), it takes a reorg deeper than 4 blocks.\n\n## Relation to existing issues and PRs\n- `#22022` and `#22138` track live `logsDB` `ErrParentHashMismatch` loops after `verifiedDB` already has commits; `#22036` and `#22237` were closed because auto-rewinding post-commit `logsDB` without an L1 reorg could hide an unexpected safe-chain divergence. Here, `verifiedDB` is still empty and the trigger is an L1 reorg during cold-start backfill.\n- `#22253` (closed stale without merge) proposed gating cold-start backfill on finalized L1, which would also prevent this window if preferred over pre-commit tail reconciliation.\n\n## Question before PR\nI have a small patch that checks sealed `logsDB` tails against `OutputV0AtBlockNumber` while `obs.LastVerified == nil && obs.L1Consistent`, reconciles diverged tails, re-runs backfill when enabled, and waits one round before verifying.\n\nTwo trade-offs to confirm before opening a PR:\n- Checking `OutputV0AtBlockNumber` per chain per round adds an RPC read while `verifiedDB` is empty (stopping once `T_0` commits), and it does not distinguish an L1 reorg from an unexpected L2 divergence during that pre-commit window.\n- Would you prefer this pre-commit reconciliation approach, or gating cold-start backfill on finalized L1 along the lines of `#22253`?\n",
+      "createdAt": "2026-12-30T07:52:03Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABt-HTAw",
+      "title": "op-supernode: tryInitFromVerifiedDB sets verificationStartTimestamp to lastTS+1 instead of firstTS",
+      "author": "ThomasRitaine",
+      "number": 24666,
+      "repository": "ethereum-optimism/optimism",
+      "body": "When `op-supernode` restarts with a non-empty `verifiedDB` covering `[firstTS, lastTS]`, `(*Interop).tryInitFromVerifiedDB` sets `i.verificationStartTimestamp = lastTS + 1` (`op-supernode/supernode/activity/interop/interop.go:348-349`).\n\n`verificationStartTimestamp` is only used as the fallback returned by `(*Interop).firstVerifiableTimestamp()` when `verifiedDB` is empty (`interop.go:242-252`). While `verifiedDB` still has entries, `verifiedDB.FirstTimestamp()` masks the wrong value, and `observeRound()` already uses `verifiedDB.LastTimestamp() + 1` for forward progress (`interop.go:614-623`).\n\nIf a later full rewind empties `verifiedDB` (`buildRewindPlan` allows this when `first == activationTimestamp` under default `DefaultLogBackfillDepth`, or at any height with `--interop.log-backfill-depth=0`), `firstVerifiableTimestamp()` jumps from `firstTS` to `lastTS + 1`:\n\n1. `observeRound()` skips verifying `[firstTS, lastTS]` on the new fork (`interop.go:625`).\n2. `VerifiedResultAtTimestamp()` returns `ErrBeforeVerifiedDB` instead of `ethereum.NotFound` for `[firstTS, lastTS]` (`interop.go:1280-1286`), so `Superroot.atTimestamp` falls back to `composeHandoffDataFromOptimistic`.\n3. `verifyCanAddTimestamp()` accepts sealing `lastTS + 1` into an empty `logsDB` (`logdb.go:166-172`).\n4. Valid executing messages at or after `lastTS + 1` referencing initiating messages in the skipped range fail `sourceDB.Contains` on the cleared `logsDB` and get invalidated.\n5. `VerifiedAtTimestamp()` returns `true` for the skipped range (`interop.go:1245-1251`).\n\n## Notes on reachability\nUnder default `DefaultLogBackfillDepth > 0`, this requires a restart with `first == activationTimestamp` followed by a full rewind emptying `verifiedDB`. With `--interop.log-backfill-depth=0`, it applies at any post-activation height. `op-node/flags/flags.go:256` still defaults `verifier.l1-confs` to `0` (while docs recommend `4` after `#24626`).\n\nThis is separate from `#22984`, which covered `applyRewindPlan` clearing cold-start backfill when `first > activationTimestamp`.\n\n## Fix\nStore `FirstTimestamp()` instead of `LastTimestamp() + 1` in `tryInitFromVerifiedDB()`, update the field comment and resume log line, and adjust the three tests in `startup_test.go` that asserted `lastTS + 1`. I have a minimal patch ready to submit.\n",
+      "createdAt": "2026-12-30T07:49:27Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    },
+    {
+      "id": "I_kwDODjvEJM8AAAABt96DqA",
+      "title": "op-supernode: virtual node stop and rewind do not wait for drain or synchronize pause with replacement",
+      "author": "ThomasRitaine",
+      "number": 24664,
+      "repository": "ethereum-optimism/optimism",
+      "body": "When `op-supernode` pauses a chain to rewind the execution engine or invalidate a block, `simpleChainContainer.RewindEngine`, `simpleChainContainer.PauseAndStopVN`, and `simpleVirtualNode.Stop` do not guarantee that the active virtual node (and its inner `op-node`) has finished stopping before `engine.Rewind` or invalidation proceeds.\n\nWhile reading the `op-supernode` lifecycle code on `develop` (`107f14f685e73365880828d383bc8918b7d004ce`), I found three races:\n\n1. **Async drain without waiting.** `simpleVirtualNode.Stop` cancels `runCtx` and returns `nil` right away while `Start` calls `n.Stop(stopCtx)` after releasing `v.mu` (`op-supernode/supernode/chain_container/virtual_node/virtual_node.go:152-163,182-203`). Neither `RewindEngine` nor `PauseAndStopVN` waits for `Start` to exit. While `op-node` is still closing its driver and L2 engine client, it can send a late `ForkchoiceUpdate` after `verifyRewindState` finishes and overwrite the rewound unsafe/safe heads.\n2. **Snapshot before pause in `RewindEngine`.** `RewindEngine` reads `vn := c.getVN()` before calling `c.Pause(ctx)` (`op-supernode/supernode/chain_container/chain_container.go:778-793`). If `Start` restarts between those two calls, it installs and starts a new virtual node while `RewindEngine` stops the old one and rewinds the EL.\n3. **Stop before Start is ignored.** `Start` publishes `c.setVN(vn)` in `VNStateNotStarted`, reads `c.pause.Load()`, and then calls `vn.Start(ctx)` (`chain_container.go:402-420`). If `Stop` arrives between `c.pause.Load()` returning `false` and `vn.Start` taking `v.mu`, `simpleVirtualNode.Stop` returns `nil` without changing state, so `Start` still launches `op-node` while paused.\n\nThere is also a data race in `simpleVirtualNode.Start` between writing `innerErr` in the goroutine (`virtual_node.go:144`) and reading it after `n.Stop(stopCtx)` (`virtual_node.go:170`).\n\nFinally, in `Interop.applyPendingTransition`, errors from `PauseAndStopVN` are only logged before invalidation continues (`op-supernode/supernode/activity/interop/interop.go:844-848`). Once `Stop` actually waits on `ctx`, a timeout or cancellation can return an error there, so invalidation should abort and resume already-frozen chains when the activity context is still alive.\n\n## Context\n- `#19571` intended to freeze all virtual nodes before any invalidation rewind; waiting for drain makes sure they have actually stopped before rewind begins.\n- `#19573` addressed unsynchronized pointer reads on `c.vn`, while the pause/start/snapshot windows stayed open.\n\n## Reproduction\nAll three races and the `innerErr` data race reproduce with unit tests under `-race` in `op-supernode/supernode/chain_container/virtual_node` and `op-supernode/supernode/chain_container` on `107f14f`. I have a minimal patch ready to open as a PR.\n",
+      "createdAt": "2026-12-30T07:36:24Z",
+      "closedAt": null,
+      "state": "OPEN",
+      "commentCount": 0
+    }
+  ],
   "topPRs": [
+    {
+      "id": "PR_kwDODjvEJM8AAAABbdgwuw",
+      "title": "op-supernode: wait for virtual node drain and synchronize pause with restart",
+      "author": "ThomasRitaine",
+      "number": 24665,
+      "body": "Fixes #24664\n\n## Problem\n`PauseAndStopVN` and `RewindEngine` did not guarantee that the active virtual node had finished shutting down before engine rewind or invalidation started:\n\n- `simpleVirtualNode.Stop` returned immediately while `Start` ran `n.Stop(stopCtx)` asynchronously, and `Start` read `innerErr` without waiting for the `n.Start` goroutine.\n- `simpleVirtualNode.Stop` ignored `VNStateNotStarted`, so a stop between `c.pause.Load()` and `vn.Start` still launched the inner node while paused.\n- `RewindEngine` read `c.getVN()` before setting `c.pause`, letting a concurrent restart slip a replacement virtual node in between.\n- `Interop.applyPendingTransition` only logged errors from `PauseAndStopVN`, which becomes reachable once `Stop` respects `ctx`.\n\n## Changes\n- `virtual_node.go`:\n  - Add a `done` channel closed after `n.Stop(stopCtx)` and `<-innerDone` complete; `Stop` waits on `done` or `ctx.Done()` outside `v.mu` (so `SyncStatus` callbacks during shutdown cannot deadlock).\n  - Transition `VNStateNotStarted` to `VNStateStopped` in `Stop` so a later `Start` returns `ErrVirtualNodeCantStart`.\n  - Synchronize `n.Start(runCtx)` with shutdown via `innerMu` and `<-innerDone`, fixing the `innerErr` data race and ensuring `n.Start` does not begin after `n.Stop` starts. Documented that `innerNode.Start` must return promptly without blocking on `Stop` (matching `OpNode.Start`).\n  - Cancel `runCtx` and clear `v.cancel` if `innerNodeFactory` fails.\n- `chain_container.go`:\n  - Add `vnDone` under `c.vnMu`, created in `Start` only when `!paused && !stopped` and closed after `vn.Start` and `vn.Stop` exit.\n  - Wrap `c.pause.Store` in `Pause` and `Resume` under `c.vnMu`.\n  - Snapshot `vn` and `vnDone` while setting `c.pause` together under `c.vnMu` in `RewindEngine` and `PauseAndStopVN`, and wait on `vnDone` outside `c.vnMu` via `waitVNDone`.\n  - Skip `VNRestarts.Inc()` if the container is already paused when `vn` exits.\n- `interop.go`:\n  - If `PauseAndStopVN` fails in `applyPendingTransition`, resume the failing chain and previously frozen chains (only when `i.ctx.Err() == nil`) and return the error before invalidating any block.\n- Tests:\n  - Added `TestVirtualNode_StopWaitsForInnerDrain` and `TestVirtualNode_StopBeforeStartPreventsLaunch` in `virtual_node_test.go`.\n  - Added `rewind_freeze_race_test.go` covering `PauseAndStopVN` drain wait, `RewindEngine` drain wait, and the concurrent restart snapshot race.\n  - Added `TestFreezeAllBeforeRewind/aborts_and_resumes_frozen_chains_when_PauseAndStopVN_fails` in `interop_test.go`.\n\nNote on scope: `chain_container.Stop` still writes `c.stop.Store(true)` before `c.getVN()` (ordered by `vnMu`), and `Interop.resetChainEnginesIfNeeded` still pauses one chain at a time.\n\n## Verification\nTested on `107f14f685e73365880828d383bc8918b7d004ce` (with `superchain-configs.zip` populated):\n\n- All 6 new/updated tests fail before the fix (with the two `virtual_node` tests also triggering the `innerErr` data race) and pass with `-race` after the fix:\n  - `go test -v -race -count=1 -run '^(TestVirtualNode_Stop(WaitsForInnerDrain|BeforeStartPreventsLaunch)|TestChainContainer_(PauseAndStopVNDoesNotReturnWhileVNDraining|RewindEngine(WaitsForVNExitBeforeELRewind|ConcurrentRestartSnapshotRace)))$' ./op-supernode/supernode/chain_container/virtual_node ./op-supernode/supernode/chain_container`\n  - `go test -v -race -count=1 -run '^TestFreezeAllBeforeRewind$/^aborts_and_resumes_frozen_chains_when_PauseAndStopVN_fails$' ./op-supernode/supernode/activity/interop`\n- Before the final comment and test-handshake cleanup (same production logic):\n  - `go test -race -count=1 ./op-supernode/supernode/activity/interop/...` passes.\n  - `go test -count=1 ./op-supernode/supernode/chain_container/... ./op-supernode/supernode/activity/interop/...` passes.\n  (Full `-race` runs of `virtual_node` and `chain_container` hit pre-existing data races in `virtual_node_test.go` and `chain_container_test.go`, so I only ran `-race` on the new tests there.)\n- `gofmt -l` is clean on all touched files.\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-30T07:43:24Z",
+      "mergedAt": null,
+      "additions": 727,
+      "deletions": 39
+    },
     {
       "id": "PR_kwDODjvEJM8AAAABbYfCZQ",
       "title": "op-supernode: clear pending logs when raftwallogdb SealBlock fails",
@@ -19,16 +68,78 @@
       "mergedAt": null,
       "additions": 102,
       "deletions": 10
+    },
+    {
+      "id": "PR_kwDODjvEJM8AAAABbdmPVw",
+      "title": "op-supernode: record FirstTimestamp in tryInitFromVerifiedDB",
+      "author": "ThomasRitaine",
+      "number": 24667,
+      "body": "Fixes #24666\n\n## Problem\n`(*Interop).tryInitFromVerifiedDB` stored `lastTS + 1` in `verificationStartTimestamp`. That field is the fallback lower bound returned by `firstVerifiableTimestamp()` whenever `verifiedDB` is empty (`observeRound` already reads `verifiedDB.LastTimestamp() + 1` whenever `verifiedDB` is non-empty).\n\nIf a restarted node later undergoes a full rewind that empties `verifiedDB` (reachable when `first == activationTimestamp` under default `DefaultLogBackfillDepth`, or at any height with `--interop.log-backfill-depth=0`), `firstVerifiableTimestamp()` jumps to `lastTS + 1`, skipping verification of `[firstTS, lastTS]`, returning `ErrBeforeVerifiedDB` from `VerifiedResultAtTimestamp`, letting `verifyCanAddTimestamp` seal `lastTS + 1` into an empty `logsDB`, and invalidating valid executing messages that reference initiating messages in `[firstTS, lastTS]`.\n\n## Changes\n- `op-supernode/supernode/activity/interop/interop.go`:\n  - Read `i.verifiedDB.FirstTimestamp()` in `tryInitFromVerifiedDB` and assign `firstTS` to `i.verificationStartTimestamp`.\n  - Log both `firstTimestamp` and `resumeTimestamp` (`lastTS + 1`) on resume so startup logs remain clear.\n  - Update the comment on `verificationStartTimestamp` to match its actual role as the `firstVerifiableTimestamp` fallback.\n- `op-supernode/supernode/activity/interop/startup_test.go`:\n  - Update `TestFastInit_ResumesFromVerifiedDB`, `TestFastInit_ResumeBelowActivationIsAllowed`, and `TestFirstVerifiableTimestamp_PrefersVerifiedDB` to expect `firstTS`.\n  - Extend `TestFastInit_ResumesFromVerifiedDB` with two committed entries (`500`, `501`), rewind through `500`, and assert `firstVerifiableTimestamp() == 500`, `observeRound().NextTimestamp == 500`, `VerifiedAtTimestamp` is `false`, and `VerifiedResultAtTimestamp` returns `ethereum.NotFound`.\n\n## Verification\nTested on `107f14f685e73365880828d383bc8918b7d004ce` (with `superchain-configs.zip` populated):\n\n- Before the fix (prior to splitting the resume log fields): the three updated tests in `startup_test.go` fail (`502` vs `500`, `51` vs `50`, `201` vs `200`).\n- After the fix: `go test -race -count=1 ./op-supernode/supernode/activity/interop/...` passes (`interop` and `raftwallogdb`).\n- `gofmt -l` is clean on both touched files.\n",
+      "repository": "ethereum-optimism/optimism",
+      "createdAt": "2026-12-30T07:49:58Z",
+      "mergedAt": null,
+      "additions": 43,
+      "deletions": 13
     }
   ],
   "codeChanges": {
     "additions": 0,
     "deletions": 0,
     "files": 0,
-    "commitCount": 1
+    "commitCount": 3
   },
   "completedItems": [],
   "topContributors": [
+    {
+      "username": "sjonpaulbrown",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/33456632?u=b952f2888f001c1e70e368b8eaab32cc759cd642&v=4",
+      "totalScore": 101.9341068797035,
+      "prScore": 101.9341068797035,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "ThomasRitaine",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/43563793?u=c5b01f6a7989f92b2b784d2bc3ff1c1e4300158a&v=4",
+      "totalScore": 54.80751167193631,
+      "prScore": 48.80751167193631,
+      "issueScore": 6,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xiamflux",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/175354924?u=a1b15ed46794542530aed61f7f7fd40dc0968c3f&v=4",
+      "totalScore": 40.08939650691849,
+      "prScore": 40.08939650691849,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "0xarktos",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/263621852?u=7a1c95ff1a1cfa73d784020518a43a80906c5420&v=4",
+      "totalScore": 29.480812070809108,
+      "prScore": 29.480812070809108,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "geoknee",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/1833419?u=89cf6b0e4e1cae909bb2641e58be5201710f6d82&v=4",
+      "totalScore": 19.5,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 19.5,
+      "commentScore": 0,
+      "summary": null
+    },
     {
       "username": "crypto-mma",
       "avatarUrl": "https://avatars.githubusercontent.com/u/364074674?u=1401ef803fcf340908ea7b09192ef5364af1f848&v=4",
@@ -38,11 +149,31 @@
       "reviewScore": 0,
       "commentScore": 0,
       "summary": null
+    },
+    {
+      "username": "mark1996211",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/342449966?v=4",
+      "totalScore": 10,
+      "prScore": 0,
+      "issueScore": 0,
+      "reviewScore": 10,
+      "commentScore": 0,
+      "summary": null
+    },
+    {
+      "username": "nove-superchain-registry",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/58791460?v=4",
+      "totalScore": 6.553306144334054,
+      "prScore": 6.553306144334054,
+      "issueScore": 0,
+      "reviewScore": 0,
+      "commentScore": 0,
+      "summary": null
     }
   ],
-  "newPRs": 1,
+  "newPRs": 3,
   "mergedPRs": 0,
-  "newIssues": 0,
+  "newIssues": 3,
   "closedIssues": 0,
-  "activeContributors": 1
+  "activeContributors": 4
 }
